@@ -264,3 +264,26 @@ def test_password_change_via_panel_keeps_own_session_only(app, config_file):
     assert other.get('/api/stats').status_code == 401
     assert _login(other).status_code == 401
     assert _login(other, USERNAME, "a brand new password").status_code == 200
+
+
+def test_whitespace_only_password_keeps_stored_password(client, config_file):
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = "        "
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+    assert _read_config(config_file)["webpanel"]["password"] == PASSWORD
+
+
+@pytest.mark.parametrize("password", ["changeme ", " short  "])
+def test_saving_password_that_trims_to_invalid_is_refused(client, config_file, password):
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = password
+    assert client.put('/api/config', json={"config": cfg}).status_code == 400
+    assert _read_config(config_file)["webpanel"]["password"] == PASSWORD
+
+
+def test_padded_changeme_on_disk_is_not_usable(config_file):
+    _write_config(config_file, username="admin", password=" changeme ")
+    client = _create_webpanel_app().test_client()
+    assert _login(client, "admin", "changeme").status_code == 503

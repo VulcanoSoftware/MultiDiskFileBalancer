@@ -2872,12 +2872,13 @@ _SECRET_PASSWORD_SECTIONS = {
 
 
 def _webpanel_password_usable(password):
-    password = str(password or "")
+    password = str(password or "").strip()
     return bool(password) and password not in WEBPANEL_INSECURE_PASSWORDS
 
 
 def _webpanel_password_problem(password):
-    password = str(password or "")
+    # Validate the value that is actually stored: config loading strips it.
+    password = str(password or "").strip()
     if not password:
         return "Password is required."
     if password in WEBPANEL_INSECURE_PASSWORDS:
@@ -2919,7 +2920,7 @@ def _merge_config_secrets(incoming, on_disk):
         if not isinstance(sec, dict):
             continue
         sec = dict(sec)
-        if str(sec.get('password') or "") == "":
+        if str(sec.get('password') or "").strip() == "":
             disk_sec = on_disk.get(section) if isinstance(on_disk.get(section), dict) else {}
             disk_pw = str(disk_sec.get('password') or "")
             if disk_pw:
@@ -3171,7 +3172,7 @@ def _create_webpanel_app():
         cfg = body.get("config")
         disk_cfg = _load_config_from_disk()
         incoming_wp = cfg.get("webpanel") if isinstance(cfg, dict) and isinstance(cfg.get("webpanel"), dict) else {}
-        new_wp_password = str(incoming_wp.get("password") or "")
+        new_wp_password = str(incoming_wp.get("password") or "").strip()
         if new_wp_password:
             problem = _webpanel_password_problem(new_wp_password)
             if problem:

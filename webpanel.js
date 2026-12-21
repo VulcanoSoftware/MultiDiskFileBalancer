@@ -1014,8 +1014,12 @@ async function boot() {
   if (logoutBtn) {
     logoutBtn.addEventListener("click", async () => {
       try {
-        await fetch("/logout", { method: "POST" });
-      } catch (e) {}
+        const res = await fetch("/logout", { method: "POST" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (e) {
+        alert(`Log out failed: ${String(e.message || e)}. Please try again.`);
+        return;
+      }
       window.location.href = "/login";
     });
   }

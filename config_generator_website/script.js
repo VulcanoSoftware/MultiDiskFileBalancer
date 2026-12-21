@@ -107,6 +107,12 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // Keeps a valid 0 instead of replacing it with the default (parseInt(...) || d would).
+  function intOrDefault(raw, fallback) {
+    const n = parseInt(raw, 10);
+    return Number.isNaN(n) || n < 0 ? fallback : n;
+  }
+
   function generateYaml() {
     const validSrcFolders = srcFolders.filter((f) => f.trim() !== '');
     const validDisks = disks.filter((d) => d.name.trim() !== '' && d.path.trim() !== '');
@@ -115,7 +121,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const backupStrategy = inputBackupStrategy.value;
     const raidSimulation = inputRaidSimulation.value;
-    const minFileAgeHours = parseInt(inputMinFileAge.value, 10) || 4;
+    const minFileAgeHours = intOrDefault(inputMinFileAge.value, 4);
     const scanIntervalSeconds = parseInt(inputScanInterval.value, 10) || 120;
 
     const webpanelEnabled = inputWebpanelEnabled.value === 'true';
@@ -134,7 +140,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const fuseEnabled = inputFuseEnabled.value === 'true';
     const fuseMountPoint = inputFuseMountPoint.value.trim() || '/home/user/Desktop/mount';
 
-    const spaceCheckMinFreeGB = parseInt(inputSpaceCheckMinFree.value, 10) || 40;
+    const spaceCheckMinFreeGB = intOrDefault(inputSpaceCheckMinFree.value, 40);
     const autoCleanupOnMove = inputAutoCleanupOnMove.value === 'true';
 
     let yaml = `# VulcanoCraft MultiDisk FileBalancer config\n`;
