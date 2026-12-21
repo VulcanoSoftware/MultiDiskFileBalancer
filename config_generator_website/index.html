@@ -140,8 +140,8 @@
               <div class="field">
                 <label for="cfg_webdav_enabled">WebDAV Enabled</label>
                 <select id="cfg_webdav_enabled">
+                  <option value="false" selected>false</option>
                   <option value="true">true</option>
-                  <option value="false">false</option>
                 </select>
               </div>
               <div class="field">
@@ -149,15 +149,31 @@
                 <input type="number" id="cfg_webdav_port" value="8080" min="1" max="65535">
               </div>
               <div class="field">
+                <label for="cfg_webdav_username">WebDAV Username</label>
+                <input type="text" id="cfg_webdav_username" value="admin" placeholder="admin">
+              </div>
+              <div class="field">
+                <label for="cfg_webdav_password">WebDAV Password</label>
+                <input type="password" id="cfg_webdav_password" value="" placeholder="Min. 8 characters, required to enable" autocomplete="new-password">
+              </div>
+              <div class="field">
                 <label for="cfg_sftp_enabled">SFTP Enabled</label>
                 <select id="cfg_sftp_enabled">
+                  <option value="false" selected>false</option>
                   <option value="true">true</option>
-                  <option value="false">false</option>
                 </select>
               </div>
               <div class="field">
                 <label for="cfg_sftp_port">SFTP Port</label>
                 <input type="number" id="cfg_sftp_port" value="8081" min="1" max="65535">
+              </div>
+              <div class="field">
+                <label for="cfg_sftp_username">SFTP Username</label>
+                <input type="text" id="cfg_sftp_username" value="raiduser" placeholder="raiduser">
+              </div>
+              <div class="field">
+                <label for="cfg_sftp_password">SFTP Password</label>
+                <input type="password" id="cfg_sftp_password" value="" placeholder="Min. 8 characters, required to enable" autocomplete="new-password">
               </div>
               <div class="field">
                 <label for="cfg_fuse_enabled">FUSE Virtual Mount</label>
@@ -202,6 +218,7 @@
                 <button type="button" class="btn-sm secondary" id="downloadConfigBtn"><i class="fas fa-download"></i> Download</button>
               </div>
             </div>
+            <div class="config-warnings" id="configWarnings" role="alert" hidden></div>
             <pre class="yaml-output" id="yamlOutput"></pre>
             <div class="copy-status" id="copyStatus"></div>
           </div>
@@ -248,9 +265,9 @@
           <h3>Access Web Panel</h3>
           <p>Open your browser and navigate to your web panel:</p>
           <div class="code-box">
-            <code>http://&lt;your-server-ip&gt;:5000</code>
+            <code id="panelUrl">http://&lt;your-server-ip&gt;:5000</code>
           </div>
-          <p class="step-hint">Sign in with the username & password configured in Step 4 above.</p>
+          <p class="step-hint" id="panelHint">Sign in with the username & password configured in Step 4 above.</p>
         </div>
       </div>
     </div>

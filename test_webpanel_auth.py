@@ -358,3 +358,53 @@ def test_startup_hashes_plain_password(config_file):
     assert "password" not in out["webpanel"]
     assert check_password_hash(out["webpanel"]["password_hash"], PASSWORD)
     assert _stored_secret_matches(config_file, PASSWORD)
+
+
+# Logout revokes the session on the server
+
+
+def test_cookie_copied_before_logout_is_rejected(client):
+    _login(client)
+    assert client.get('/api/stats').status_code == 200
+    with client.session_transaction() as sess:
+        stolen = dict(sess)
+
+    assert client.post('/logout', json={}).status_code == 200
+
+    with client.session_transaction() as sess:
+        sess.update(stolen)
+    res = client.get('/api/stats')
+    assert res.status_code == 401
+
+
+def test_response_finishing_after_logout_does_not_revive_session(app):
+    browser = app.test_client()
+    _login(browser)
+    with browser.session_transaction() as sess:
+        in_flight = dict(sess)  # cookie an in-flight request would write back
+
+    assert browser.post('/logout', json={}).status_code == 200
+    with browser.session_transaction() as sess:
+        sess.update(in_flight)
+    assert browser.get('/api/stats').status_code == 401
+
+
+def test_logout_of_one_session_keeps_the_other(app):
+    a = app.test_client()
+    b = app.test_client()
+    _login(a)
+    _login(b)
+    a.post('/logout', json={})
+    assert a.get('/api/stats').status_code == 401
+    assert b.get('/api/stats').status_code == 200
+
+
+def test_new_login_ends_previous_session_of_same_browser(client):
+    _login(client)
+    with client.session_transaction() as sess:
+        first = dict(sess)
+    _login(client)
+    with client.session_transaction() as sess:
+        sess.clear()
+        sess.update(first)
+    assert client.get('/api/stats').status_code == 401

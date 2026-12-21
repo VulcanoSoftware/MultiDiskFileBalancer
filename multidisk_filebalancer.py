@@ -3116,6 +3116,35 @@ def _create_webpanel_app():
 
     config_lock = threading.Lock()
     cred_state = {'key': None, 'token': None}
+    # Server-side list of logged-in sessions: id -> absolute expiry time.
+    # Logging out removes the id, so a copied or late-arriving cookie is useless.
+    active_sessions = {}
+    session_lifetime = 1800  # 30 minutes in seconds
+
+    def _start_server_session(now):
+        sid = secrets.token_urlsafe(32)
+        with login_lock:
+            for old_sid in [k for k, exp in active_sessions.items() if exp <= now]:
+                active_sessions.pop(old_sid, None)
+            active_sessions[sid] = now + session_lifetime
+        return sid
+
+    def _server_session_valid(sid, now):
+        if not sid:
+            return False
+        with login_lock:
+            expires = active_sessions.get(sid)
+            if expires is None:
+                return False
+            if expires <= now:
+                active_sessions.pop(sid, None)
+                return False
+            return True
+
+    def _end_server_session(sid):
+        if sid:
+            with login_lock:
+                active_sessions.pop(sid, None)
 
     def _current_credentials():
         """(username, password hash) from config.yml, hashing a plain password first."""
@@ -3160,6 +3189,8 @@ def _create_webpanel_app():
         session_timeout = 1800  # 30 minutes in seconds
 
         expired = (now - login_time > session_timeout) or (now - last_activity > session_timeout)
+        if not expired and not _server_session_valid(session.get('sid'), now):
+            expired = True
         if not expired:
             # Changing the username or password logs out every existing session.
             cur_user, cur_hash = _current_credentials()
@@ -3169,6 +3200,7 @@ def _create_webpanel_app():
                 expired = True
 
         if expired:
+            _end_server_session(session.get('sid'))
             session.clear()
             if request.path.startswith('/api/'):
                 return jsonify({"error": "Session expired"}), 401
@@ -3230,10 +3262,12 @@ def _create_webpanel_app():
             pass_ok = check_password_hash(expected_hash, password)
             if user_ok and pass_ok:
                 _clear_failures(client)
+                _end_server_session(session.get('sid'))
                 session.clear()
                 session['authenticated'] = True
                 session['user'] = expected_user
                 session['login_time'] = now
+                session['sid'] = _start_server_session(now)
                 session['last_activity'] = now
                 session['cred_token'] = _credentials_token(expected_user, expected_hash)
                 session.permanent = True
@@ -3256,6 +3290,7 @@ def _create_webpanel_app():
 
     @app.route("/logout", methods=["GET", "POST"])
     def logout_page():
+        _end_server_session(session.get('sid'))
         session.clear()
         if request.is_json:
             return jsonify({"success": True})

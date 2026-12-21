@@ -29,20 +29,63 @@ document.addEventListener('DOMContentLoaded', () => {
   const inputWebdavPort = document.getElementById('cfg_webdav_port');
   const inputSftpEnabled = document.getElementById('cfg_sftp_enabled');
   const inputSftpPort = document.getElementById('cfg_sftp_port');
+  const inputWebdavUser = document.getElementById('cfg_webdav_username');
+  const inputWebdavPass = document.getElementById('cfg_webdav_password');
+  const inputSftpUser = document.getElementById('cfg_sftp_username');
+  const inputSftpPass = document.getElementById('cfg_sftp_password');
+  const configWarnings = document.getElementById('configWarnings');
+  const panelUrl = document.getElementById('panelUrl');
+  const panelHint = document.getElementById('panelHint');
+
+  const MIN_PASS_LENGTH = 8;
+  const INSECURE_PASS_VALUES = ['changeme', 'admin', 'password'];
+  let currentWarnings = [];
+
+  // Single-quoted YAML scalar: safe for '#', ':', quotes and leading symbols.
+  const yamlQuote = (v) => `'${String(v).replace(/'/g, "''")}'`;
+
+  function passUsable(value) {
+    const v = String(value || '').trim();
+    return v.length >= MIN_PASS_LENGTH && !INSECURE_PASS_VALUES.includes(v.toLowerCase());
+  }
+
+  // Builds an input with DOM properties, so quotes in values are kept as typed.
+  function makeInput(value, placeholder, className, index, ariaLabel) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = value;
+    input.placeholder = placeholder;
+    input.className = className;
+    input.dataset.index = String(index);
+    input.setAttribute('aria-label', ariaLabel);
+    return input;
+  }
+
+  function makeDeleteButton(className, index, ariaLabel) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `btn-icon ${className}`;
+    btn.dataset.index = String(index);
+    btn.setAttribute('aria-label', ariaLabel);
+    btn.title = ariaLabel;
+    const icon = document.createElement('i');
+    icon.className = 'fas fa-trash';
+    icon.setAttribute('aria-hidden', 'true');
+    btn.appendChild(icon);
+    return btn;
+  }
   const inputFuseEnabled = document.getElementById('cfg_fuse_enabled');
   const inputFuseMountPoint = document.getElementById('cfg_fuse_mount_point');
   const inputSpaceCheckMinFree = document.getElementById('cfg_space_check_default_min_free_gb');
   const inputAutoCleanupOnMove = document.getElementById('cfg_auto_cleanup_on_move');
 
   function renderSrcFolders() {
-    srcFoldersContainer.innerHTML = '';
+    srcFoldersContainer.replaceChildren();
     srcFolders.forEach((folder, index) => {
       const row = document.createElement('div');
       row.className = 'list-row';
-      row.innerHTML = `
-        <input type="text" value="${folder}" placeholder="/path/to/folder" class="src-input" data-index="${index}">
-        <button type="button" class="btn-icon delete" data-index="${index}"><i class="fas fa-trash"></i></button>
-      `;
+      row.appendChild(makeInput(folder, '/path/to/folder', 'src-input', index, `Input folder ${index + 1}`));
+      row.appendChild(makeDeleteButton('delete', index, `Remove input folder ${index + 1}`));
       srcFoldersContainer.appendChild(row);
     });
 
@@ -67,15 +110,13 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderDisks() {
-    disksContainer.innerHTML = '';
+    disksContainer.replaceChildren();
     disks.forEach((disk, index) => {
       const row = document.createElement('div');
       row.className = 'list-row disk-row';
-      row.innerHTML = `
-        <input type="text" value="${disk.name}" placeholder="disk${index + 1}" class="disk-name" data-index="${index}">
-        <input type="text" value="${disk.path}" placeholder="/media/storage/out${index + 1}" class="disk-path" data-index="${index}">
-        <button type="button" class="btn-icon delete-disk" data-index="${index}"><i class="fas fa-trash"></i></button>
-      `;
+      row.appendChild(makeInput(disk.name, `disk${index + 1}`, 'disk-name', index, `Storage disk ${index + 1} name`));
+      row.appendChild(makeInput(disk.path, `/media/storage/out${index + 1}`, 'disk-path', index, `Storage disk ${index + 1} path`));
+      row.appendChild(makeDeleteButton('delete-disk', index, `Remove storage disk ${index + 1}`));
       disksContainer.appendChild(row);
     });
 
@@ -127,15 +168,44 @@ document.addEventListener('DOMContentLoaded', () => {
     const webpanelEnabled = inputWebpanelEnabled.value === 'true';
     const webpanelPort = parseInt(inputWebpanelPort.value, 10) || 5000;
     const webpanelUser = inputWebpanelUser.value.trim() || 'admin';
-    // No default password: if left empty, MultiDisk FileBalancer asks for one on first start.
-    const webpanelPass = inputWebpanelPass.value.trim();
-    const yamlQuote = (v) => `'${String(v).replace(/'/g, "''")}'`;
+    const warnings = [];
 
-    const webdavEnabled = inputWebdavEnabled.value === 'true';
+    // No default password: if left empty, MultiDisk FileBalancer asks for one on first start.
+    let webpanelPass = inputWebpanelPass.value.trim();
+    if (webpanelPass && !passUsable(webpanelPass)) {
+      warnings.push(`Web panel password must be at least ${MIN_PASS_LENGTH} characters and not a default value. It is left empty, so you are asked for one on first start.`);
+      webpanelPass = '';
+    }
+
+    // WebDAV and SFTP are only enabled with a password the user chose.
+    const webdavUser = inputWebdavUser.value.trim() || 'admin';
+    const webdavPass = inputWebdavPass.value.trim();
+    let webdavEnabled = inputWebdavEnabled.value === 'true';
+    if (webdavEnabled && !passUsable(webdavPass)) {
+      warnings.push(`WebDAV stays disabled until you set its own password (at least ${MIN_PASS_LENGTH} characters, not a default value).`);
+      webdavEnabled = false;
+    }
     const webdavPort = parseInt(inputWebdavPort.value, 10) || 8080;
 
-    const sftpEnabled = inputSftpEnabled.value === 'true';
+    const sftpUser = inputSftpUser.value.trim() || 'raiduser';
+    const sftpPass = inputSftpPass.value.trim();
+    let sftpEnabled = inputSftpEnabled.value === 'true';
+    if (sftpEnabled && !passUsable(sftpPass)) {
+      warnings.push(`SFTP stays disabled until you set its own password (at least ${MIN_PASS_LENGTH} characters, not a default value).`);
+      sftpEnabled = false;
+    }
     const sftpPort = parseInt(inputSftpPort.value, 10) || 8081;
+
+    const seenNames = new Set();
+    const seenPaths = new Set();
+    validDisks.forEach((disk) => {
+      const name = disk.name.trim();
+      const path = disk.path.trim().replace(/\/+$/, '');
+      if (seenNames.has(name)) warnings.push(`Two storage disks are named "${name}". Give every disk its own name.`);
+      if (seenPaths.has(path)) warnings.push(`Two storage disks use the path "${disk.path}". Give every disk its own path.`);
+      seenNames.add(name);
+      seenPaths.add(path);
+    });
 
     const fuseEnabled = inputFuseEnabled.value === 'true';
     const fuseMountPoint = inputFuseMountPoint.value.trim() || '/home/user/Desktop/mount';
@@ -146,20 +216,20 @@ document.addEventListener('DOMContentLoaded', () => {
     let yaml = `# VulcanoCraft MultiDisk FileBalancer config\n`;
     yaml += `# generated via MDFB Config Generator\n\n`;
 
-    yaml += `src: ${primarySrc}\n\n`;
+    yaml += `src: ${yamlQuote(primarySrc)}\n\n`;
     yaml += `src_folders:\n`;
     validSrcFolders.forEach((folder) => {
-      yaml += `  - ${folder}\n`;
+      yaml += `  - ${yamlQuote(folder)}\n`;
     });
 
     yaml += `\nwebhook_url: ''\n\n`;
 
     yaml += `disks:\n`;
     validDisks.forEach((disk) => {
-      yaml += `  - name: ${disk.name}\n    path: ${disk.path}\n`;
+      yaml += `  - name: ${yamlQuote(disk.name)}\n    path: ${yamlQuote(disk.path)}\n`;
     });
 
-    yaml += `\nlast_disk: ${lastDisk}\n\n`;
+    yaml += `\nlast_disk: ${yamlQuote(lastDisk)}\n\n`;
 
     yaml += `settings:\n`;
     yaml += `  min_file_age_hours: ${minFileAgeHours}\n`;
@@ -178,16 +248,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
     yaml += `space_hunter_disks:\n`;
     validDisks.forEach((disk) => {
-      yaml += `  - action: delete\n    min_free_gb: ${spaceCheckMinFreeGB}\n    path: ${disk.path}\n    move_destination: null\n`;
+      yaml += `  - action: delete\n    min_free_gb: ${spaceCheckMinFreeGB}\n    path: ${yamlQuote(disk.path)}\n    move_destination: null\n`;
     });
 
     yaml += `\nreverse_raid:\n`;
     yaml += `  enabled: false\n`;
     yaml += `  source_paths:\n`;
     validDisks.forEach((disk) => {
-      yaml += `    - ${disk.path}\n`;
+      yaml += `    - ${yamlQuote(disk.path)}\n`;
     });
-    yaml += `  destination_path: ${primarySrc}\n`;
+    yaml += `  destination_path: ${yamlQuote(primarySrc)}\n`;
     yaml += `  min_file_age_hours: 12\n`;
     yaml += `  run_interval_minutes: 10\n\n`;
 
@@ -195,18 +265,18 @@ document.addEventListener('DOMContentLoaded', () => {
     yaml += `  enabled: ${webdavEnabled ? 'true' : 'false'}\n`;
     yaml += `  host: 0.0.0.0\n`;
     yaml += `  port: ${webdavPort}\n`;
-    yaml += `  username: 'admin'\n`;
-    yaml += `  password: 'changeme'\n`;
-    yaml += `  upload_src: ${primarySrc}\n`;
+    yaml += `  username: ${yamlQuote(webdavUser)}\n`;
+    yaml += `  password: ${yamlQuote(webdavEnabled ? webdavPass : '')}\n`;
+    yaml += `  upload_src: ${yamlQuote(primarySrc)}\n`;
     yaml += `  use_fuse_mount_as_root: true\n\n`;
 
     yaml += `sftp_server:\n`;
     yaml += `  enabled: ${sftpEnabled ? 'true' : 'false'}\n`;
     yaml += `  host: 0.0.0.0\n`;
     yaml += `  port: ${sftpPort}\n`;
-    yaml += `  username: 'raiduser'\n`;
-    yaml += `  password: 'changeme'\n`;
-    yaml += `  upload_src: ${primarySrc}\n`;
+    yaml += `  username: ${yamlQuote(sftpUser)}\n`;
+    yaml += `  password: ${yamlQuote(sftpEnabled ? sftpPass : '')}\n`;
+    yaml += `  upload_src: ${yamlQuote(primarySrc)}\n`;
     yaml += `  use_fuse_mount_as_root: true\n\n`;
 
     yaml += `nfs_server:\n`;
@@ -214,13 +284,13 @@ document.addEventListener('DOMContentLoaded', () => {
     yaml += `  host: 0.0.0.0\n`;
     yaml += `  port: 2049\n`;
     yaml += `  permitted: '*'\n`;
-    yaml += `  upload_src: ${primarySrc}\n`;
+    yaml += `  upload_src: ${yamlQuote(primarySrc)}\n`;
     yaml += `  use_fuse_mount_as_root: true\n\n`;
 
     yaml += `fuse_server:\n`;
     yaml += `  enabled: ${fuseEnabled ? 'true' : 'false'}\n`;
-    yaml += `  mount_point: ${fuseMountPoint}\n`;
-    yaml += `  upload_src: ${primarySrc}\n\n`;
+    yaml += `  mount_point: ${yamlQuote(fuseMountPoint)}\n`;
+    yaml += `  upload_src: ${yamlQuote(primarySrc)}\n\n`;
 
     yaml += `filebrowser:\n`;
     yaml += `  enabled: false\n`;
@@ -237,22 +307,60 @@ document.addEventListener('DOMContentLoaded', () => {
     yaml += `  username: ${yamlQuote(webpanelUser)}\n`;
     yaml += `  password: ${yamlQuote(webpanelPass)}\n`;
 
+    currentWarnings = warnings;
     return yaml;
+  }
+
+  function hasBlockingWarnings() {
+    return currentWarnings.some((w) => w.startsWith('Two storage disks'));
   }
 
   function updateYaml() {
     yamlOutput.textContent = generateYaml();
+
+    configWarnings.replaceChildren();
+    if (currentWarnings.length) {
+      const list = document.createElement('ul');
+      currentWarnings.forEach((w) => {
+        const item = document.createElement('li');
+        item.textContent = w;
+        list.appendChild(item);
+      });
+      configWarnings.appendChild(list);
+    }
+    configWarnings.hidden = currentWarnings.length === 0;
+
+    // Duplicate disks would make a mirror with fewer real copies: block export.
+    const blocked = hasBlockingWarnings();
+    copyConfigBtn.disabled = blocked;
+    downloadConfigBtn.disabled = blocked;
+
+    const panelOn = inputWebpanelEnabled.value === 'true';
+    const port = parseInt(inputWebpanelPort.value, 10) || 5000;
+    panelUrl.textContent = panelOn ? `http://<your-server-ip>:${port}` : 'Web panel is disabled in step 4.';
+    panelHint.textContent = panelOn
+      ? 'Sign in with the username & password configured in Step 4 above.'
+      : 'Enable the web panel in step 4 to manage MultiDisk FileBalancer from your browser.';
+  }
+
+  function nextFreeDisk() {
+    const names = new Set(disks.map((d) => d.name.trim()));
+    const paths = new Set(disks.map((d) => d.path.trim()));
+    let num = disks.length + 1;
+    while (names.has(`disk${num}`) || paths.has(`/media/storage/out${num}`)) num += 1;
+    return { name: `disk${num}`, path: `/media/storage/out${num}` };
   }
 
   addSrcFolderBtn.addEventListener('click', () => {
-    srcFolders.push(`/media/storage/input${srcFolders.length + 1}`);
+    let num = srcFolders.length + 1;
+    while (srcFolders.includes(`/media/storage/input${num}`)) num += 1;
+    srcFolders.push(`/media/storage/input${num}`);
     renderSrcFolders();
     updateYaml();
   });
 
   addDiskBtn.addEventListener('click', () => {
-    const num = disks.length + 1;
-    disks.push({ name: `disk${num}`, path: `/media/storage/out${num}` });
+    disks.push(nextFreeDisk());
     renderDisks();
     updateYaml();
   });
@@ -270,6 +378,10 @@ document.addEventListener('DOMContentLoaded', () => {
     inputWebdavPort,
     inputSftpEnabled,
     inputSftpPort,
+    inputWebdavUser,
+    inputWebdavPass,
+    inputSftpUser,
+    inputSftpPass,
     inputFuseEnabled,
     inputFuseMountPoint,
     inputSpaceCheckMinFree,
@@ -284,6 +396,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   copyConfigBtn.addEventListener('click', async () => {
+    if (hasBlockingWarnings()) return;
     try {
       await navigator.clipboard.writeText(yamlOutput.textContent);
       copyStatus.textContent = 'Copied config.yml to clipboard!';
@@ -298,6 +411,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   downloadConfigBtn.addEventListener('click', () => {
+    if (hasBlockingWarnings()) return;
     const blob = new Blob([yamlOutput.textContent], { type: 'text/yaml' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
