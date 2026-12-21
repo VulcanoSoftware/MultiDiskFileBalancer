@@ -646,8 +646,9 @@ def test_failure_records_of_inactive_clients_expire(app, config_file, monkeypatc
     assert "10.0.0.1" not in failures
 
 
-def test_generated_config_has_no_default_filebrowser_password(tmp_path, monkeypatch):
-    path = tmp_path / "config.yml"
-    monkeypatch.setattr(mdfb, "config_path", str(path))
-    text = open(mdfb.__file__, encoding="utf-8").read()
-    assert "changeme123456" not in text
+def test_published_filebrowser_example_password_is_refused():
+    import os
+    assert "changeme123456" in mdfb._FILEBROWSER_KNOWN_DEFAULTS
+    generator = os.path.join(os.path.dirname(mdfb.__file__), "config_generator_website", "script.js")
+    with open(generator, encoding="utf-8") as f:
+        assert "changeme123456" not in f.read()

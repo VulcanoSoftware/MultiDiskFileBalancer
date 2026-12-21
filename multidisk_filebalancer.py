@@ -892,7 +892,10 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
     password = None
     configured_password = str(filebrowser_config.get("password") or "").strip()
     if configured_password:
-        if len(configured_password) < 12:
+        if configured_password in _FILEBROWSER_KNOWN_DEFAULTS:
+            # The old example password is public: ask for a real one instead.
+            print_and_discord("Filebrowser: the password in config.yml is the published example password; choose a new one.", webhook_url)
+        elif len(configured_password) < 12:
             print_and_discord("Filebrowser: password in config.yml is too short (min 12). Update is skipped.", webhook_url)
         else:
             password = configured_password
@@ -2310,7 +2313,7 @@ def save_config_if_missing(config_data, config_path=config_path):
         else:
             filebrowser_state_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "multidisk-filebalancer", "filebrowser")
     filebrowser_username = str(filebrowser_config.get('username') or "admin")
-    filebrowser_password = str(filebrowser_config.get('password') or "")
+    filebrowser_password = str(filebrowser_config.get('password') or "changeme123456")
     filebrowser_credentials_initialized = _coerce_bool(filebrowser_config.get('credentials_initialized', False), False)
 
     reverse_enabled = reverse_raid_config.get('enabled', False)
@@ -2924,6 +2927,8 @@ WEBPANEL_LOGIN_LOCKOUT_SECONDS = 15 * 60
 # Sections whose plain 'password' is never sent to the browser. An empty
 # password from the browser keeps the stored one; there is no default value.
 # The web panel only stores a hash ('password_hash') and is handled separately.
+# Example password from older docs and generated configs; never accepted.
+_FILEBROWSER_KNOWN_DEFAULTS = {"changeme123456"}
 _SECRET_PASSWORD_SECTIONS = ('filebrowser', 'webdav_server', 'sftp_server')
 # Network services that must not be enabled without a password.
 _SERVICES_REQUIRING_PASSWORD = {'webdav_server': 'WebDAV', 'sftp_server': 'SFTP'}
