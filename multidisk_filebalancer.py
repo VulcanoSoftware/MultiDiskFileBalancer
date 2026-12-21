@@ -2434,8 +2434,7 @@ def save_config_if_missing(config_data, config_path=config_path):
     lines.append(f"  port: {filebrowser_port}")
     lines.append(f"  state_dir: {filebrowser_state_dir}")
     lines.append(f"  username: {filebrowser_username}")
-    if filebrowser_password:
-        lines.append(f"  password: {_yaml_single_quoted(filebrowser_password)}")
+    lines.append(f"  password: {_yaml_single_quoted(filebrowser_password)}")
     lines.append(f"  credentials_initialized: {_bool_to_yaml(filebrowser_credentials_initialized)}")
     lines.append("")
     lines.append("webpanel:")
