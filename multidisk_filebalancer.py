@@ -750,6 +750,18 @@ def _install_docker_if_missing(webhook_url):
     return True, attempted, docker_exe
 
 
+def _filebrowser_check_password(candidate):
+    """(password, None) if usable, else (None, 'empty' | 'too_short' | 'known_default')."""
+    candidate = str(candidate or "").strip()
+    if not candidate:
+        return None, "empty"
+    if candidate in _FILEBROWSER_KNOWN_DEFAULTS:
+        return None, "known_default"
+    if len(candidate) < 12:
+        return None, "too_short"
+    return candidate, None
+
+
 def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
     if not isinstance(filebrowser_config, dict):
         filebrowser_config = {}
@@ -892,13 +904,12 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
     password = None
     configured_password = str(filebrowser_config.get("password") or "").strip()
     if configured_password:
-        if configured_password in _FILEBROWSER_KNOWN_DEFAULTS:
+        password, problem = _filebrowser_check_password(configured_password)
+        if problem == "known_default":
             # The old example password is public: ask for a real one instead.
             print_and_discord("Filebrowser: the password in config.yml is the published example password; choose a new one.", webhook_url)
-        elif len(configured_password) < 12:
+        elif problem == "too_short":
             print_and_discord("Filebrowser: password in config.yml is too short (min 12). Update is skipped.", webhook_url)
-        else:
-            password = configured_password
 
     need_credentials = (is_first_db_boot or not _coerce_bool(filebrowser_config.get("credentials_initialized", False), False))
     if need_credentials and not password:
@@ -911,13 +922,16 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
             if p1 != p2:
                 print("Passwords do not match. Try again.")
                 continue
-            if not p1:
+            password, problem = _filebrowser_check_password(p1)
+            if problem == "empty":
                 print("Password cannot be empty.")
                 continue
-            if len(p1) < 12:
+            if problem == "too_short":
                 print("Password is too short. Minimum length is 12.")
                 continue
-            password = p1
+            if problem == "known_default":
+                print("That is the published example password. Choose another one.")
+                continue
             break
 
     def _docker_run_filebrowser_cli(args, timeout=120):
@@ -5423,7 +5437,16 @@ def main():
             except Exception as exc:
                 print_and_discord(f"FUSE mount active, but folder is not readable for this user: {exc}", webhook_url)
 
-    start_filebrowser_docker(config.get("filebrowser", {}), fuse_server_config.get("mount_point"), webhook_url)
+    try:
+        start_filebrowser_docker(config.get("filebrowser", {}), fuse_server_config.get("mount_point"), webhook_url)
+    except EOFError:
+        # Filebrowser is optional: without a terminal to answer its questions,
+        # skip it instead of stopping the balancer.
+        print_and_discord(
+            "Filebrowser needs a password but there is no terminal to ask for one. "
+            "Set filebrowser.password (min. 12 characters) in config.yml; Filebrowser is skipped for now.",
+            webhook_url,
+        )
 
     webdav_serve_root_path = None
     if webdav_enabled and webdav_server_config.get('use_fuse_mount_as_root', True):

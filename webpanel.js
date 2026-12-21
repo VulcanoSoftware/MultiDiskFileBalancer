@@ -497,11 +497,20 @@ function updateDashboard(stats) {
   renderInsights(stats.insights);
 }
 
+// Number of config saves in flight. A save that changes the password gives
+// this browser a new session; a background request still carrying the old
+// cookie may get a 401 meanwhile, which must not send the user to /login.
+let pendingConfigSaves = 0;
+
 async function fetchJson(url, opts) {
   const res = await fetch(url, opts);
   const ct = res.headers.get("content-type") || "";
   if (!res.ok) {
     if (res.status === 401) {
+      const isSave = Boolean(opts && opts.method === "PUT");
+      if (!isSave && pendingConfigSaves > 0) {
+        throw new Error("Unauthorized (config save in progress)");
+      }
       if (ct.includes("application/json")) {
         const j = await res.json().catch(() => null);
         // A save that was stored but whose session ended: say so before leaving.
@@ -931,6 +940,7 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
+  pendingConfigSaves += 1;
   try {
     const cfg = collectConfigFromForm();
     const data = await fetchJson("/api/config", {
@@ -943,6 +953,8 @@ async function saveConfig() {
     setSaveStatus(`Saved.${note}`, true);
   } catch (e) {
     setSaveStatus(`Failed to save: ${String(e.message || e)}`, false);
+  } finally {
+    pendingConfigSaves -= 1;
   }
 }
 

@@ -648,7 +648,10 @@ def test_failure_records_of_inactive_clients_expire(app, config_file, monkeypatc
 
 def test_published_filebrowser_example_password_is_refused():
     import os
-    assert "changeme123456" in mdfb._FILEBROWSER_KNOWN_DEFAULTS
+    assert mdfb._filebrowser_check_password("changeme123456") == (None, "known_default")
+    assert mdfb._filebrowser_check_password("short") == (None, "too_short")
+    assert mdfb._filebrowser_check_password("  ") == (None, "empty")
+    assert mdfb._filebrowser_check_password(" a long enough secret ") == ("a long enough secret", None)
     generator = os.path.join(os.path.dirname(mdfb.__file__), "config_generator_website", "script.js")
     with open(generator, encoding="utf-8") as f:
         assert "changeme123456" not in f.read()
