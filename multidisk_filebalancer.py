@@ -11,6 +11,8 @@ import stat
 import errno
 import sys
 import hashlib
+import hmac
+import getpass
 import signal
 import atexit
 import subprocess
@@ -2290,7 +2292,7 @@ def save_config_if_missing(config_data, config_path=config_path):
     webpanel_host = str(webpanel_config.get('host', '0.0.0.0'))
     webpanel_port = _coerce_int(webpanel_config.get('port', 5000), default=5000, min_value=1, max_value=65535)
     webpanel_username = str(webpanel_config.get('username') or 'admin').strip() or 'admin'
-    webpanel_password = str(webpanel_config.get('password') or 'changeme').strip() or 'changeme'
+    webpanel_password = str(webpanel_config.get('password') or '').strip()
 
     filebrowser_enabled = _coerce_bool(filebrowser_config.get('enabled', True), True)
     filebrowser_port = _coerce_int(filebrowser_config.get('port', 8082), default=8082, min_value=1, max_value=65535)
@@ -2425,15 +2427,15 @@ def save_config_if_missing(config_data, config_path=config_path):
     lines.append(f"  port: {filebrowser_port}")
     lines.append(f"  state_dir: {filebrowser_state_dir}")
     lines.append(f"  username: {filebrowser_username}")
-    lines.append(f"  password: '{filebrowser_password}'")
+    lines.append(f"  password: {_yaml_single_quoted(filebrowser_password)}")
     lines.append(f"  credentials_initialized: {_bool_to_yaml(filebrowser_credentials_initialized)}")
     lines.append("")
     lines.append("webpanel:")
     lines.append(f"  enabled: {_bool_to_yaml(webpanel_enabled)}")
     lines.append(f"  host: {webpanel_host}")
     lines.append(f"  port: {webpanel_port}")
-    lines.append(f"  username: '{webpanel_username}'")
-    lines.append(f"  password: '{webpanel_password}'")
+    lines.append(f"  username: {_yaml_single_quoted(webpanel_username)}")
+    lines.append(f"  password: {_yaml_single_quoted(webpanel_password)}")
 
     with open(config_path, 'w', encoding='utf-8') as config_file:
         config_file.write("\n".join(lines) + "\n")
@@ -2592,7 +2594,7 @@ def _normalize_config_for_runtime(cfg):
         'host': str(webpanel.get('host', '127.0.0.1')),
         'port': _coerce_int(webpanel.get('port', 5000), default=5000, min_value=1, max_value=65535),
         'username': str(webpanel.get('username') or 'admin').strip() or 'admin',
-        'password': str(webpanel.get('password') or 'changeme').strip() or 'changeme',
+        'password': str(webpanel.get('password') or '').strip(),
     }
 
     filebrowser = out.get('filebrowser')
@@ -2853,10 +2855,184 @@ def _build_insights(cfg, disks_usage, snapshot):
     return insights
 
 
+WEBPANEL_MIN_PASSWORD_LENGTH = 8
+WEBPANEL_INSECURE_PASSWORDS = {"changeme"}
+WEBPANEL_LOGIN_MAX_FAILURES = 5
+WEBPANEL_LOGIN_WINDOW_SECONDS = 15 * 60
+WEBPANEL_LOGIN_LOCKOUT_SECONDS = 15 * 60
+
+# Sections whose 'password' is never sent to the browser. The value is what an
+# empty password falls back to when nothing is stored on disk yet.
+_SECRET_PASSWORD_SECTIONS = {
+    'webpanel': None,
+    'filebrowser': None,
+    'webdav_server': 'admin',
+    'sftp_server': 'admin',
+}
+
+
+def _webpanel_password_usable(password):
+    password = str(password or "")
+    return bool(password) and password not in WEBPANEL_INSECURE_PASSWORDS
+
+
+def _webpanel_password_problem(password):
+    password = str(password or "")
+    if not password:
+        return "Password is required."
+    if password in WEBPANEL_INSECURE_PASSWORDS:
+        return "This password is not allowed, choose another one."
+    if len(password) < WEBPANEL_MIN_PASSWORD_LENGTH:
+        return f"Password must be at least {WEBPANEL_MIN_PASSWORD_LENGTH} characters."
+    return None
+
+
+def _yaml_single_quoted(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _mask_config_secrets(cfg):
+    """Copy of cfg with all passwords blanked, plus which ones are set."""
+    out = dict(cfg or {})
+    secrets_set = {}
+    for section in _SECRET_PASSWORD_SECTIONS:
+        sec = out.get(section)
+        if not isinstance(sec, dict):
+            continue
+        sec = dict(sec)
+        secrets_set[section] = bool(str(sec.get('password') or ""))
+        if section == 'webpanel':
+            secrets_set[section] = _webpanel_password_usable(sec.get('password'))
+        sec['password'] = ""
+        out[section] = sec
+    return out, secrets_set
+
+
+def _merge_config_secrets(incoming, on_disk):
+    """An empty password from the browser means 'keep the current one'."""
+    if not isinstance(incoming, dict):
+        return incoming
+    on_disk = on_disk if isinstance(on_disk, dict) else {}
+    out = dict(incoming)
+    for section, fallback in _SECRET_PASSWORD_SECTIONS.items():
+        sec = out.get(section)
+        if not isinstance(sec, dict):
+            continue
+        sec = dict(sec)
+        if str(sec.get('password') or "") == "":
+            disk_sec = on_disk.get(section) if isinstance(on_disk.get(section), dict) else {}
+            disk_pw = str(disk_sec.get('password') or "")
+            if disk_pw:
+                sec['password'] = disk_pw
+            elif fallback is not None:
+                sec['password'] = fallback
+            else:
+                sec.pop('password', None)
+        out[section] = sec
+    return out
+
+
+def _webpanel_credentials_fingerprint(secret_key, username, password):
+    msg = f"{username}\0{password}".encode('utf-8')
+    return hmac.new(secret_key, msg, hashlib.sha256).hexdigest()
+
+
+def _prompt_webpanel_credentials(default_username="admin"):
+    print("The web panel requires a username and password.")
+    username = input(f"Web panel username (default {default_username}): ").strip() or default_username
+    while True:
+        p1 = getpass.getpass("Web panel password: ")
+        problem = _webpanel_password_problem(p1)
+        if problem:
+            print(problem)
+            continue
+        p2 = getpass.getpass("Web panel password (again): ")
+        if p1 != p2:
+            print("Passwords do not match.")
+            continue
+        return username, p1
+
+
+def _ensure_webpanel_password(config, webhook_url):
+    """Make sure an enabled web panel has a real password before it starts."""
+    webpanel = config.get('webpanel') if isinstance(config.get('webpanel'), dict) else {}
+    if not _coerce_bool(webpanel.get('enabled', True), True):
+        return config
+    if _webpanel_password_usable(webpanel.get('password')):
+        return config
+    interactive = False
+    try:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        interactive = False
+    if not interactive:
+        print_and_discord(
+            "Web panel login is disabled: set webpanel.password in config.yml "
+            f"(at least {WEBPANEL_MIN_PASSWORD_LENGTH} characters, not 'changeme').",
+            webhook_url,
+        )
+        return config
+    default_username = str(webpanel.get('username') or 'admin').strip() or 'admin'
+    username, password = _prompt_webpanel_credentials(default_username)
+    disk_cfg = _load_config_from_disk() or dict(config)
+    disk_webpanel = disk_cfg.get('webpanel') if isinstance(disk_cfg.get('webpanel'), dict) else {}
+    disk_webpanel = dict(disk_webpanel)
+    disk_webpanel['username'] = username
+    disk_webpanel['password'] = password
+    disk_cfg['webpanel'] = disk_webpanel
+    try:
+        _save_config_to_disk(disk_cfg)
+    except Exception as exc:
+        print_and_discord(f"Could not save web panel password to config.yml: {exc}", webhook_url)
+    config = dict(config)
+    new_webpanel = dict(webpanel)
+    new_webpanel['username'] = username
+    new_webpanel['password'] = password
+    config['webpanel'] = new_webpanel
+    return config
+
+
 def _create_webpanel_app():
     app = Flask(__name__)
-    app.secret_key = os.urandom(24)
+    app.secret_key = os.urandom(32)
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
+
+    login_failures = {}
+    login_lock = threading.Lock()
+
+    def _client_key():
+        return request.remote_addr or "unknown"
+
+    def _lockout_remaining(key, now):
+        with login_lock:
+            entry = login_failures.get(key)
+            if not entry:
+                return 0
+            locked_until = entry.get('locked_until', 0)
+            if locked_until > now:
+                return int(locked_until - now) + 1
+            return 0
+
+    def _record_failure(key, now):
+        with login_lock:
+            entry = login_failures.setdefault(key, {'times': [], 'locked_until': 0})
+            entry['times'] = [t for t in entry['times'] if now - t < WEBPANEL_LOGIN_WINDOW_SECONDS]
+            entry['times'].append(now)
+            if len(entry['times']) >= WEBPANEL_LOGIN_MAX_FAILURES:
+                entry['locked_until'] = now + WEBPANEL_LOGIN_LOCKOUT_SECONDS
+                entry['times'] = []
+            # Forget stale entries so the dict cannot grow without bound.
+            for k in [k for k, v in login_failures.items()
+                      if not v['times'] and v.get('locked_until', 0) <= now]:
+                login_failures.pop(k, None)
+
+    def _clear_failures(key):
+        with login_lock:
+            login_failures.pop(key, None)
+
+    def _current_credentials():
+        wp_cfg = _normalize_config_for_runtime(_load_config_from_disk()).get("webpanel", {})
+        return str(wp_cfg.get("username") or "admin"), str(wp_cfg.get("password") or "")
 
     @app.before_request
     def check_auth():
@@ -2874,7 +3050,17 @@ def _create_webpanel_app():
         last_activity = session.get('last_activity', 0)
         session_timeout = 1800  # 30 minutes in seconds
 
-        if (now - login_time > session_timeout) or (now - last_activity > session_timeout):
+        expired = (now - login_time > session_timeout) or (now - last_activity > session_timeout)
+        if not expired:
+            # Changing the username or password logs out every existing session.
+            cur_user, cur_pass = _current_credentials()
+            expected_fp = _webpanel_credentials_fingerprint(app.secret_key, cur_user, cur_pass)
+            if not _webpanel_password_usable(cur_pass) or not hmac.compare_digest(
+                str(session.get('cred_fp') or ""), expected_fp
+            ):
+                expired = True
+
+        if expired:
             session.clear()
             if request.path.startswith('/api/'):
                 return jsonify({"error": "Session expired"}), 401
@@ -2909,22 +3095,44 @@ def _create_webpanel_app():
             username = (data.get("username") or "").strip()
             password = (data.get("password") or "").strip()
 
-            cfg = _normalize_config_for_runtime(_load_config_from_disk())
-            wp_cfg = cfg.get("webpanel", {})
-            expected_user = str(wp_cfg.get("username") or "admin").strip() or "admin"
-            expected_pass = str(wp_cfg.get("password") or "changeme").strip() or "changeme"
+            now = time.time()
+            client = _client_key()
+            remaining = _lockout_remaining(client, now)
+            if remaining:
+                msg = f"Too many failed login attempts. Try again in {max(1, remaining // 60)} minute(s)."
+                if request.is_json:
+                    resp = jsonify({"error": msg})
+                else:
+                    resp = app.response_class(msg, mimetype="text/plain")
+                resp.status_code = 429
+                resp.headers["Retry-After"] = str(remaining)
+                return resp
 
-            if username == expected_user and password == expected_pass:
+            expected_user, expected_pass = _current_credentials()
+            if not _webpanel_password_usable(expected_pass):
+                msg = ("Web panel login is disabled until a password is set: add webpanel.password "
+                       f"to config.yml (at least {WEBPANEL_MIN_PASSWORD_LENGTH} characters, not 'changeme') "
+                       "or restart the program to be asked for one.")
+                if request.is_json:
+                    return jsonify({"error": msg}), 503
+                return msg, 503
+
+            user_ok = hmac.compare_digest(username.encode('utf-8'), expected_user.encode('utf-8'))
+            pass_ok = hmac.compare_digest(password.encode('utf-8'), expected_pass.encode('utf-8'))
+            if user_ok and pass_ok:
+                _clear_failures(client)
                 session.clear()
                 session['authenticated'] = True
                 session['user'] = expected_user
-                session['login_time'] = time.time()
-                session['last_activity'] = time.time()
+                session['login_time'] = now
+                session['last_activity'] = now
+                session['cred_fp'] = _webpanel_credentials_fingerprint(app.secret_key, expected_user, expected_pass)
                 session.permanent = True
                 if request.is_json:
                     return jsonify({"success": True, "redirect": "/panel"})
                 return redirect("/panel")
             else:
+                _record_failure(client, now)
                 if request.is_json:
                     return jsonify({"error": "Invalid username or password"}), 401
                 if os.path.exists(os.path.join(current_dir, "login.html")):
@@ -2947,11 +3155,13 @@ def _create_webpanel_app():
     @app.get("/api/config")
     def api_get_config():
         cfg = _normalize_config_for_runtime(_load_config_from_disk())
+        masked, secrets_set = _mask_config_secrets(cfg)
         return jsonify({
-            "config": cfg,
+            "config": masked,
             "meta": {
                 "config_path": os.path.abspath(config_path),
                 "loaded_at": time.time(),
+                "secrets_set": secrets_set,
             },
         })
 
@@ -2959,6 +3169,14 @@ def _create_webpanel_app():
     def api_put_config():
         body = request.get_json(silent=True) or {}
         cfg = body.get("config")
+        disk_cfg = _load_config_from_disk()
+        incoming_wp = cfg.get("webpanel") if isinstance(cfg, dict) and isinstance(cfg.get("webpanel"), dict) else {}
+        new_wp_password = str(incoming_wp.get("password") or "")
+        if new_wp_password:
+            problem = _webpanel_password_problem(new_wp_password)
+            if problem:
+                return jsonify({"error": f"Web panel password: {problem}"}), 400
+        cfg = _merge_config_secrets(cfg, disk_cfg)
         try:
             validated = _validate_config_for_save(cfg)
         except Exception as exc:
@@ -2968,12 +3186,20 @@ def _create_webpanel_app():
         except Exception as exc:
             _stats_record_error(exc)
             return jsonify({"error": f"Could not save config.yml: {exc}"}), 500
+        # Other sessions are logged out by a credential change; keep this one.
+        wp_saved = validated.get("webpanel") or {}
+        session['user'] = str(wp_saved.get("username") or "admin")
+        session['cred_fp'] = _webpanel_credentials_fingerprint(
+            app.secret_key, session['user'], str(wp_saved.get("password") or "")
+        )
+        masked, secrets_set = _mask_config_secrets(validated)
         return jsonify({
-            "config": validated,
+            "config": masked,
             "meta": {
                 "config_path": os.path.abspath(config_path),
                 "saved_at": time.time(),
                 "note": "Restart required to apply everything.",
+                "secrets_set": secrets_set,
             },
         })
 
@@ -4370,11 +4596,13 @@ def main():
         default_webpanel_host = str(webpanel_cfg.get('host', '0.0.0.0'))
         default_webpanel_port = _coerce_int(webpanel_cfg.get('port', 5000), default=5000, min_value=1, max_value=65535)
         default_webpanel_username = str(webpanel_cfg.get('username') or 'admin').strip() or 'admin'
-        default_webpanel_password = str(webpanel_cfg.get('password') or 'changeme').strip() or 'changeme'
+        default_webpanel_password = str(webpanel_cfg.get('password') or '').strip()
         host_input = input(f"Webserver host (default {default_webpanel_host}): ").strip()
         port_input = input(f"Webserver port (default {default_webpanel_port}): ").strip()
         selected_host = host_input or default_webpanel_host
         selected_port = _coerce_int(port_input, default=default_webpanel_port, min_value=1, max_value=65535)
+        if not _webpanel_password_usable(default_webpanel_password):
+            default_webpanel_username, default_webpanel_password = _prompt_webpanel_credentials(default_webpanel_username)
         config['webpanel'] = {
             'enabled': True,
             'host': selected_host,
@@ -4678,7 +4906,7 @@ def main():
             'host': str(webpanel_cfg_from_runtime.get('host', '0.0.0.0')),
             'port': _coerce_int(webpanel_cfg_from_runtime.get('port', 5000), default=5000, min_value=1, max_value=65535),
             'username': str(webpanel_cfg_from_runtime.get('username') or 'admin').strip() or 'admin',
-            'password': str(webpanel_cfg_from_runtime.get('password') or 'changeme').strip() or 'changeme',
+            'password': str(webpanel_cfg_from_runtime.get('password') or '').strip(),
         }
 
         new_config = {
@@ -4809,6 +5037,7 @@ def main():
     initial_vfs_paths = build_vfs_base_paths(src_folders, disks, extra_vfs_paths)
     set_vfs_base_paths(initial_vfs_paths)
 
+    config = _ensure_webpanel_password(config, webhook_url)
     start_webpanel_thread(config, webhook_url)
 
     fuse_start_status = start_fuse_server_thread(fuse_server_config, fuse_upload_src, webhook_url)

@@ -788,13 +788,13 @@ function fillConfigForm(cfg, meta) {
   setIfPresent("cfg-webdav_server-enabled", Boolean(webdav.enabled ?? false));
   setIfPresent("cfg-webdav_server-port", webdav.port ?? 8080);
   setIfPresent("cfg-webdav_server-username", webdav.username ?? "admin");
-  setIfPresent("cfg-webdav_server-password", webdav.password ?? "admin");
+  
 
   const sftp = cfg.sftp_server && typeof cfg.sftp_server === "object" ? cfg.sftp_server : {};
   setIfPresent("cfg-sftp_server-enabled", Boolean(sftp.enabled ?? false));
   setIfPresent("cfg-sftp_server-port", sftp.port ?? 8081);
   setIfPresent("cfg-sftp_server-username", sftp.username ?? "admin");
-  setIfPresent("cfg-sftp_server-password", sftp.password ?? "admin");
+  
 
   const nfs = cfg.nfs_server && typeof cfg.nfs_server === "object" ? cfg.nfs_server : {};
   setIfPresent("cfg-nfs_server-enabled", Boolean(nfs.enabled ?? false));
@@ -809,7 +809,7 @@ function fillConfigForm(cfg, meta) {
   setIfPresent("cfg-filebrowser-port", fb.port ?? 8082);
   setIfPresent("cfg-filebrowser-state_dir", fb.state_dir ?? "");
   setIfPresent("cfg-filebrowser-username", fb.username ?? "admin");
-  setIfPresent("cfg-filebrowser-password", fb.password ?? "");
+  
   setIfPresent("cfg-filebrowser-image", fb.image ?? "filebrowser/filebrowser");
 
   const webpanel = cfg.webpanel || {};
@@ -817,7 +817,21 @@ function fillConfigForm(cfg, meta) {
   setIfPresent("cfg-webpanel-host", webpanel.host ?? "127.0.0.1");
   setIfPresent("cfg-webpanel-port", webpanel.port ?? 5000);
   setIfPresent("cfg-webpanel-username", webpanel.username ?? "admin");
-  setIfPresent("cfg-webpanel-password", webpanel.password ?? "changeme");
+
+  // Passwords are never sent to the browser. An empty field keeps the stored password.
+  const secretsSet = meta?.secrets_set || {};
+  const secretFields = {
+    webpanel: "cfg-webpanel-password",
+    filebrowser: "cfg-filebrowser-password",
+    webdav_server: "cfg-webdav_server-password",
+    sftp_server: "cfg-sftp_server-password",
+  };
+  for (const [section, id] of Object.entries(secretFields)) {
+    const el = $(id);
+    if (!el) continue;
+    el.value = "";
+    el.placeholder = secretsSet[section] ? "•••••••• (leave empty to keep)" : "Not set";
+  }
 
   if (meta?.config_path) $("configPathText").textContent = `Config: ${meta.config_path}`;
 }
@@ -867,13 +881,13 @@ function collectConfigFromForm() {
   base.webdav_server.enabled = readBoolSelect("cfg-webdav_server-enabled", false);
   base.webdav_server.port = readNumber("cfg-webdav_server-port", 8080);
   base.webdav_server.username = readText("cfg-webdav_server-username", base.webdav_server.username || "admin");
-  base.webdav_server.password = readText("cfg-webdav_server-password", base.webdav_server.password || "admin");
+  base.webdav_server.password = readText("cfg-webdav_server-password", "");
 
   base.sftp_server = base.sftp_server && typeof base.sftp_server === "object" ? base.sftp_server : {};
   base.sftp_server.enabled = readBoolSelect("cfg-sftp_server-enabled", false);
   base.sftp_server.port = readNumber("cfg-sftp_server-port", 8081);
   base.sftp_server.username = readText("cfg-sftp_server-username", base.sftp_server.username || "admin");
-  base.sftp_server.password = readText("cfg-sftp_server-password", base.sftp_server.password || "admin");
+  base.sftp_server.password = readText("cfg-sftp_server-password", "");
 
   base.nfs_server = base.nfs_server && typeof base.nfs_server === "object" ? base.nfs_server : {};
   base.nfs_server.enabled = readBoolSelect("cfg-nfs_server-enabled", false);
@@ -888,7 +902,7 @@ function collectConfigFromForm() {
   base.filebrowser.port = readNumber("cfg-filebrowser-port", 8082);
   base.filebrowser.state_dir = readText("cfg-filebrowser-state_dir", base.filebrowser.state_dir || "");
   base.filebrowser.username = readText("cfg-filebrowser-username", base.filebrowser.username || "admin");
-  base.filebrowser.password = readText("cfg-filebrowser-password", base.filebrowser.password || "");
+  base.filebrowser.password = readText("cfg-filebrowser-password", "");
   base.filebrowser.image = readText("cfg-filebrowser-image", base.filebrowser.image || "filebrowser/filebrowser");
 
   base.webpanel = base.webpanel && typeof base.webpanel === "object" ? base.webpanel : {};
@@ -896,7 +910,7 @@ function collectConfigFromForm() {
   base.webpanel.host = readText("cfg-webpanel-host", "127.0.0.1");
   base.webpanel.port = readNumber("cfg-webpanel-port", 5000);
   base.webpanel.username = readText("cfg-webpanel-username", "admin");
-  base.webpanel.password = readText("cfg-webpanel-password", "changeme");
+  base.webpanel.password = readText("cfg-webpanel-password", "");
 
   return base;
 }

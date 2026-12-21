@@ -121,7 +121,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const webpanelEnabled = inputWebpanelEnabled.value === 'true';
     const webpanelPort = parseInt(inputWebpanelPort.value, 10) || 5000;
     const webpanelUser = inputWebpanelUser.value.trim() || 'admin';
-    const webpanelPass = inputWebpanelPass.value.trim() || 'changeme';
+    // No default password: if left empty, MultiDisk FileBalancer asks for one on first start.
+    const webpanelPass = inputWebpanelPass.value.trim();
+    const yamlQuote = (v) => `'${String(v).replace(/'/g, "''")}'`;
 
     const webdavEnabled = inputWebdavEnabled.value === 'true';
     const webdavPort = parseInt(inputWebdavPort.value, 10) || 8080;
@@ -226,8 +228,8 @@ document.addEventListener('DOMContentLoaded', () => {
     yaml += `  enabled: ${webpanelEnabled ? 'true' : 'false'}\n`;
     yaml += `  host: 0.0.0.0\n`;
     yaml += `  port: ${webpanelPort}\n`;
-    yaml += `  username: '${webpanelUser}'\n`;
-    yaml += `  password: '${webpanelPass}'\n`;
+    yaml += `  username: ${yamlQuote(webpanelUser)}\n`;
+    yaml += `  password: ${yamlQuote(webpanelPass)}\n`;
 
     return yaml;
   }
