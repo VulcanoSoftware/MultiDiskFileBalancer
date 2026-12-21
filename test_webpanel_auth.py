@@ -505,3 +505,89 @@ def test_validation_error_message_is_returned(client):
     res = client.put('/api/config', json={"config": cfg})
     assert res.status_code == 400
     assert res.get_json()["error"] == "disks is required and must contain at least 1 item"
+
+
+# Third CodeRabbit review
+
+
+def test_config_temp_file_is_private_while_writing(tmp_path, monkeypatch):
+    import os
+    path = tmp_path / "config.yml"
+    path.write_text("old: true\n", encoding="utf-8")
+    os.chmod(path, 0o644)
+    monkeypatch.setattr(mdfb, "config_path", str(path))
+    seen = []
+    real_dump = mdfb.yaml.safe_dump
+
+    def spy(data, stream, **kw):
+        seen.append(os.fstat(stream.fileno()).st_mode & 0o777)
+        return real_dump(data, stream, **kw)
+
+    monkeypatch.setattr(mdfb.yaml, "safe_dump", spy)
+    mdfb._save_config_to_disk({"new": True})
+    assert seen == [0o600]
+    # The finished file keeps the mode it had before.
+    assert os.stat(path).st_mode & 0o777 == 0o644
+
+
+def test_config_save_follows_symlink(tmp_path, monkeypatch):
+    import os
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real = real_dir / "config.yml"
+    real.write_text("old: true\n", encoding="utf-8")
+    link = tmp_path / "config.yml"
+    link.symlink_to(real)
+    monkeypatch.setattr(mdfb, "config_path", str(link))
+    mdfb._save_config_to_disk({"new": True})
+    assert link.is_symlink()
+    assert yaml.safe_load(real.read_text(encoding="utf-8")) == {"new": True}
+    assert sorted(p.name for p in real_dir.iterdir()) == ["config.yml"]
+
+
+def test_logout_during_password_save_does_not_revive_session(app, config_file, monkeypatch):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        cookie = dict(sess)
+    real_save = mdfb._save_config_to_disk
+
+    def save_then_logout(cfg):
+        real_save(cfg)
+        other_tab = app.test_client()
+        with other_tab.session_transaction() as sess:
+            sess.update(cookie)
+        other_tab.post('/logout', json={})
+
+    monkeypatch.setattr(mdfb, "_save_config_to_disk", save_then_logout)
+    cfg = me.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = "a brand new password"
+    res = me.put('/api/config', json={"config": cfg})
+    assert res.status_code == 401
+    monkeypatch.setattr(mdfb, "_save_config_to_disk", real_save)
+    assert me.get('/api/stats').status_code == 401
+
+
+def test_save_admitted_before_password_change_is_refused(app, config_file, monkeypatch):
+    old_writer = app.test_client()
+    admin = app.test_client()
+    _login(old_writer)
+    _login(admin)
+    real_hash = mdfb._webpanel_hash_pass
+    calls = []
+
+    def hash_and_let_admin_rotate(value):
+        # old_writer has passed the login check; now admin changes the password.
+        if not calls:
+            calls.append(value)
+            cfg = admin.get('/api/config').get_json()["config"]
+            cfg["webpanel"]["password"] = "admin rotated password"
+            assert admin.put('/api/config', json={"config": cfg}).status_code == 200
+        return real_hash(value)
+
+    monkeypatch.setattr(mdfb, "_webpanel_hash_pass", hash_and_let_admin_rotate)
+    cfg = old_writer.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = "old writer password"
+    assert old_writer.put('/api/config', json={"config": cfg}).status_code == 401
+    assert _stored_secret_matches(config_file, "admin rotated password")
+    assert admin.get('/api/stats').status_code == 200

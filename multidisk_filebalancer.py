@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import getpass
 import secrets
+import tempfile
 import signal
 import atexit
 import subprocess
@@ -780,10 +781,11 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
         selected_port = _coerce_int(port_input, default=default_port, min_value=1, max_value=65535)
         filebrowser_config["port"] = selected_port
         try:
-            cfg = _load_config_from_disk()
-            if isinstance(cfg, dict):
-                cfg["filebrowser"] = dict(filebrowser_config)
-                _save_config_to_disk(cfg)
+            with _config_file_lock:
+                cfg = _load_config_from_disk()
+                if isinstance(cfg, dict):
+                    cfg["filebrowser"] = dict(filebrowser_config)
+                    _save_config_to_disk(cfg)
         except Exception:
             pass
 
@@ -808,14 +810,15 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     image = pinned_image
                     filebrowser_config["image"] = pinned_image
                     try:
-                        cfg = _load_config_from_disk()
-                        if isinstance(cfg, dict):
-                            cfg_fb = cfg.get("filebrowser")
-                            if not isinstance(cfg_fb, dict):
-                                cfg_fb = {}
-                            cfg_fb["image"] = pinned_image
-                            cfg["filebrowser"] = cfg_fb
-                            _save_config_to_disk(cfg)
+                        with _config_file_lock:
+                            cfg = _load_config_from_disk()
+                            if isinstance(cfg, dict):
+                                cfg_fb = cfg.get("filebrowser")
+                                if not isinstance(cfg_fb, dict):
+                                    cfg_fb = {}
+                                cfg_fb["image"] = pinned_image
+                                cfg["filebrowser"] = cfg_fb
+                                _save_config_to_disk(cfg)
                     except Exception:
                         pass
     except Exception:
@@ -836,16 +839,17 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
         state_dir = state_input or default_state_dir
         filebrowser_config["state_dir"] = state_dir
         try:
-            cfg = _load_config_from_disk()
-            if isinstance(cfg, dict):
-                cfg_fb = cfg.get("filebrowser")
-                if not isinstance(cfg_fb, dict):
-                    cfg_fb = {}
-                cfg_fb["state_dir"] = state_dir
-                if "port" in filebrowser_config:
-                    cfg_fb["port"] = filebrowser_config.get("port")
-                cfg["filebrowser"] = cfg_fb
-                _save_config_to_disk(cfg)
+            with _config_file_lock:
+                cfg = _load_config_from_disk()
+                if isinstance(cfg, dict):
+                    cfg_fb = cfg.get("filebrowser")
+                    if not isinstance(cfg_fb, dict):
+                        cfg_fb = {}
+                    cfg_fb["state_dir"] = state_dir
+                    if "port" in filebrowser_config:
+                        cfg_fb["port"] = filebrowser_config.get("port")
+                    cfg["filebrowser"] = cfg_fb
+                    _save_config_to_disk(cfg)
         except Exception:
             pass
 
@@ -953,17 +957,18 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
         filebrowser_config["password"] = password
         filebrowser_config["credentials_initialized"] = True
         try:
-            cfg = _load_config_from_disk()
-            if isinstance(cfg, dict):
-                cfg_fb = cfg.get("filebrowser")
-                if not isinstance(cfg_fb, dict):
-                    cfg_fb = {}
-                cfg_fb["username"] = username
-                cfg_fb["password"] = password
-                cfg_fb["credentials_initialized"] = True
-                cfg_fb["state_dir"] = state_dir
-                cfg["filebrowser"] = cfg_fb
-                _save_config_to_disk(cfg)
+            with _config_file_lock:
+                cfg = _load_config_from_disk()
+                if isinstance(cfg, dict):
+                    cfg_fb = cfg.get("filebrowser")
+                    if not isinstance(cfg_fb, dict):
+                        cfg_fb = {}
+                    cfg_fb["username"] = username
+                    cfg_fb["password"] = password
+                    cfg_fb["credentials_initialized"] = True
+                    cfg_fb["state_dir"] = state_dir
+                    cfg["filebrowser"] = cfg_fb
+                    _save_config_to_disk(cfg)
         except Exception:
             pass
         rc_verify, out_verify = _docker_run_filebrowser_cli(["users", "find", username, "-d", db_path_in_container], timeout=60)
@@ -2469,20 +2474,26 @@ def _load_config_from_disk():
     return cfg
 
 
+# Every read-modify-write of config.yml (web panel, Filebrowser setup) holds
+# this lock, so one writer cannot overwrite another writer's change.
+_config_file_lock = threading.RLock()
+
+
 def _save_config_to_disk(cfg):
     # Write a temporary file next to config.yml and swap it in, so an
     # interrupted save never leaves a truncated config behind.
-    target = os.path.abspath(config_path)
-    tmp_path = f"{target}.tmp-{os.getpid()}-{threading.get_ident()}"
+    # realpath: if config.yml is a symlink, replace the file it points to.
+    target = os.path.realpath(config_path)
+    target_dir = os.path.dirname(target) or "."
+    # mkstemp creates the file with mode 0600 and an unpredictable name,
+    # before any secret is written to it.
+    fd, tmp_path = tempfile.mkstemp(prefix=".config.yml.", suffix=".tmp", dir=target_dir)
     try:
-        with open(tmp_path, 'w', encoding='utf-8') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
             f.flush()
             os.fsync(f.fileno())
-        try:
-            shutil.copymode(target, tmp_path)
-        except OSError:
-            pass
+        _copy_config_file_owner_and_mode(target, tmp_path)
         os.replace(tmp_path, target)
     finally:
         if os.path.exists(tmp_path):
@@ -2490,6 +2501,24 @@ def _save_config_to_disk(cfg):
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+def _copy_config_file_owner_and_mode(target, tmp_path):
+    """Give the new file the owner, group and mode of the file it replaces."""
+    try:
+        st = os.stat(target)
+    except OSError:
+        return  # new config file: keep mode 0600
+    if hasattr(os, "chown"):
+        try:
+            if (st.st_uid, st.st_gid) != (os.getuid(), os.getgid()):
+                os.chown(tmp_path, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+    except OSError:
+        pass
 
 
 def _coerce_int(value, default=None, min_value=None, max_value=None):
@@ -3162,7 +3191,7 @@ def _create_webpanel_app():
         with login_lock:
             login_failures.pop(key, None)
 
-    config_lock = threading.Lock()
+    config_lock = _config_file_lock
     cred_state = {'key': None, 'token': None}
     # Server-side list of logged-in sessions: id -> absolute expiry time.
     # Logging out removes the id, so a copied or late-arriving cookie is useless.
@@ -3193,6 +3222,34 @@ def _create_webpanel_app():
         if sid:
             with login_lock:
                 active_sessions.pop(sid, None)
+
+    def _rotate_server_session(old_sid, now, expires_at):
+        """Swap old_sid for a new id in one step. None if old_sid was already logged out."""
+        with login_lock:
+            if not old_sid or active_sessions.get(old_sid, 0) <= now:
+                active_sessions.pop(old_sid, None)
+                return None
+            active_sessions.pop(old_sid, None)
+            new_sid = secrets.token_urlsafe(32)
+            active_sessions[new_sid] = expires_at
+            return new_sid
+
+    def _session_still_authorized(now):
+        """Recheck this request's session right before it changes anything.
+
+        Call with config_lock held: the request may have waited for the lock
+        while another session logged it out or changed the password.
+        """
+        if not _server_session_valid(session.get('sid'), now):
+            return False
+        _cur_user, cur_hash, cur_token = _current_credentials()
+        return _webpanel_hash_usable(cur_hash) and hmac.compare_digest(
+            str(session.get('cred_token') or ""), cur_token
+        )
+
+    def _session_gone_response():
+        session.clear()
+        return jsonify({"error": "Session expired"}), 401
 
     migrated_hashes = {}
 
@@ -3420,20 +3477,26 @@ def _create_webpanel_app():
                 return jsonify({"error": f"Web panel password: {_WEBPANEL_PASS_PROBLEM_MESSAGES[problem]}"}), 400
         new_hash = _webpanel_hash_pass(new_pass) if new_pass else ""
         with config_lock:
+            if not _session_still_authorized(time.time()):
+                return _session_gone_response()
             result = _save_config_from_browser(cfg, incoming_wp, new_hash)
-        if "error" in result:
-            return result["error"]
-        validated, new_token, creds_changed = result["config"], result["token"], result["changed"]
-        # Other sessions are logged out by a credential change; keep this one,
-        # under a fresh server-side session id with the same absolute deadline.
+            if "error" in result:
+                return result["error"]
+            validated, new_token, creds_changed = result["config"], result["token"], result["changed"]
+            # Other sessions are logged out by a credential change; keep this one,
+            # under a fresh server-side session id with the same absolute deadline.
+            new_sid = session.get('sid')
+            if creds_changed:
+                now = time.time()
+                login_time = float(session.get('login_time') or now)
+                new_sid = _rotate_server_session(session.get('sid'), now, login_time + session_lifetime)
+                if new_sid is None:
+                    # Logged out while saving: the change is stored, but no new session.
+                    return _session_gone_response()
         wp_saved = validated.get("webpanel") or {}
         session['user'] = str(wp_saved.get("username") or "admin")
         session['cred_token'] = new_token
-        if creds_changed:
-            now = time.time()
-            login_time = float(session.get('login_time') or now)
-            _end_server_session(session.get('sid'))
-            session['sid'] = _start_server_session(now, expires_at=login_time + session_lifetime)
+        session['sid'] = new_sid
         masked, secrets_set = _mask_config_secrets(validated)
         return jsonify({
             "config": masked,
