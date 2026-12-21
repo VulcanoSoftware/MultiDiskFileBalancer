@@ -146,6 +146,9 @@ A built-in web UI served by Flask at `http://<host>:5000` (configurable).
 - Uptime display and service status overview
 - Accessible via `/` or `/panel`
 - Configured via the `webpanel` section in `config.yml`
+- **Login required:** sessions end after 30 minutes (or 30 minutes of inactivity); 5 failed logins lock a client out for 15 minutes
+- **Password:** asked on first start, or put `password: 'your password'` under `webpanel` in `config.yml` (at least 8 characters, not `changeme`). It is replaced by a `password_hash` on the next start or login, so `config.yml` never keeps the plain password
+- **Remote access:** the panel speaks plain HTTP. Outside your local network, put it behind a reverse proxy with HTTPS
 
 ---
 
@@ -315,6 +318,8 @@ webpanel:
   enabled: true
   host: 0.0.0.0
   port: 5000
+  username: admin
+  password: 'choose a strong password'   # replaced by password_hash on first start
 
 filebrowser:
   enabled: false
