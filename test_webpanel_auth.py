@@ -591,3 +591,63 @@ def test_save_admitted_before_password_change_is_refused(app, config_file, monke
     assert old_writer.put('/api/config', json={"config": cfg}).status_code == 401
     assert _stored_secret_matches(config_file, "admin rotated password")
     assert admin.get('/api/stats').status_code == 200
+
+
+# Fourth CodeRabbit review
+
+
+def test_logout_with_pre_rotation_cookie_ends_replacement(app, config_file):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    cfg = me.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = "a brand new password"
+    assert me.put('/api/config', json={"config": cfg}).status_code == 200
+    # A logout sent before the save response arrived still has the old cookie.
+    other_tab = app.test_client()
+    with other_tab.session_transaction() as sess:
+        sess.update(old_cookie)
+    assert other_tab.post('/logout', json={}).status_code == 200
+    assert me.get('/api/stats').status_code == 401
+
+
+def _find_closure_dict(func, key, seen=None):
+    """Find the dict holding `key` among the variables a view function closes over."""
+    seen = seen if seen is not None else set()
+    if id(func) in seen:
+        return None
+    seen.add(id(func))
+    for cell in (getattr(func, "__closure__", None) or ()):
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            continue
+        if isinstance(value, dict) and key in value:
+            return value
+        if callable(value) and hasattr(value, "__closure__"):
+            found = _find_closure_dict(value, key, seen)
+            if found is not None:
+                return found
+    return None
+
+
+def test_failure_records_of_inactive_clients_expire(app, config_file, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(mdfb.time, "time", lambda: clock[0])
+    client = app.test_client()
+    client.post('/login', json={"username": USERNAME, "password": "wrong"},
+                environ_base={"REMOTE_ADDR": "10.0.0.1"})
+    clock[0] += mdfb.WEBPANEL_LOGIN_WINDOW_SECONDS + 120
+    client.post('/login', json={"username": USERNAME, "password": "wrong"},
+                environ_base={"REMOTE_ADDR": "10.0.0.2"})
+    failures = _find_closure_dict(app.view_functions['login_page'], "10.0.0.2")
+    assert failures is not None
+    assert "10.0.0.1" not in failures
+
+
+def test_generated_config_has_no_default_filebrowser_password(tmp_path, monkeypatch):
+    path = tmp_path / "config.yml"
+    monkeypatch.setattr(mdfb, "config_path", str(path))
+    text = open(mdfb.__file__, encoding="utf-8").read()
+    assert "changeme123456" not in text

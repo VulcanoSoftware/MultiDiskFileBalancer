@@ -297,7 +297,7 @@ document.addEventListener('DOMContentLoaded', () => {
     yaml += `  port: 8082\n`;
     yaml += `  state_dir: /var/lib/multidisk-filebalancer/filebrowser\n`;
     yaml += `  username: admin\n`;
-    yaml += `  password: changeme123456\n`;
+    // No password here: Filebrowser asks for one when it is first enabled.
     yaml += `  credentials_initialized: false\n\n`;
 
     yaml += `webpanel:\n`;

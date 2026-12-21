@@ -502,6 +502,11 @@ async function fetchJson(url, opts) {
   const ct = res.headers.get("content-type") || "";
   if (!res.ok) {
     if (res.status === 401) {
+      if (ct.includes("application/json")) {
+        const j = await res.json().catch(() => null);
+        // A save that was stored but whose session ended: say so before leaving.
+        if (j && j.saved) alert(j.error);
+      }
       window.location.href = "/login";
       throw new Error("Unauthorized");
     }

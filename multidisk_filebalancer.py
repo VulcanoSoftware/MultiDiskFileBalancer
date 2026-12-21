@@ -2310,7 +2310,7 @@ def save_config_if_missing(config_data, config_path=config_path):
         else:
             filebrowser_state_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "multidisk-filebalancer", "filebrowser")
     filebrowser_username = str(filebrowser_config.get('username') or "admin")
-    filebrowser_password = str(filebrowser_config.get('password') or "changeme123456")
+    filebrowser_password = str(filebrowser_config.get('password') or "")
     filebrowser_credentials_initialized = _coerce_bool(filebrowser_config.get('credentials_initialized', False), False)
 
     reverse_enabled = reverse_raid_config.get('enabled', False)
@@ -2434,7 +2434,8 @@ def save_config_if_missing(config_data, config_path=config_path):
     lines.append(f"  port: {filebrowser_port}")
     lines.append(f"  state_dir: {filebrowser_state_dir}")
     lines.append(f"  username: {filebrowser_username}")
-    lines.append(f"  password: {_yaml_single_quoted(filebrowser_password)}")
+    if filebrowser_password:
+        lines.append(f"  password: {_yaml_single_quoted(filebrowser_password)}")
     lines.append(f"  credentials_initialized: {_bool_to_yaml(filebrowser_credentials_initialized)}")
     lines.append("")
     lines.append("webpanel:")
@@ -3159,6 +3160,7 @@ def _create_webpanel_app():
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
 
     login_failures = {}
+    login_sweep = {"last": 0.0}
     login_lock = threading.Lock()
 
     def _client_key():
@@ -3182,10 +3184,15 @@ def _create_webpanel_app():
             if len(entry['times']) >= WEBPANEL_LOGIN_MAX_FAILURES:
                 entry['locked_until'] = now + WEBPANEL_LOGIN_LOCKOUT_SECONDS
                 entry['times'] = []
-            # Forget stale entries so the dict cannot grow without bound.
-            for k in [k for k, v in login_failures.items()
-                      if not v['times'] and v.get('locked_until', 0) <= now]:
-                login_failures.pop(k, None)
+            # Forget stale entries (at most once a minute) so the dict cannot
+            # grow without bound, also for clients that never come back.
+            if now - login_sweep['last'] >= 60:
+                login_sweep['last'] = now
+                for k in list(login_failures):
+                    v = login_failures[k]
+                    v['times'] = [t for t in v['times'] if now - t < WEBPANEL_LOGIN_WINDOW_SECONDS]
+                    if not v['times'] and v.get('locked_until', 0) <= now:
+                        login_failures.pop(k, None)
 
     def _clear_failures(key):
         with login_lock:
@@ -3203,6 +3210,8 @@ def _create_webpanel_app():
         with login_lock:
             for old_sid in [k for k, exp in active_sessions.items() if exp <= now]:
                 active_sessions.pop(old_sid, None)
+            for old_sid in [k for k, (_new, exp) in rotated_sessions.items() if exp <= now]:
+                rotated_sessions.pop(old_sid, None)
             active_sessions[sid] = expires_at if expires_at is not None else now + session_lifetime
         return sid
 
@@ -3218,10 +3227,24 @@ def _create_webpanel_app():
                 return False
             return True
 
-    def _end_server_session(sid):
-        if sid:
-            with login_lock:
+    # old session id -> the id that replaced it after a password change, so a
+    # logout sent with the old cookie also ends the replacement.
+    rotated_sessions = {}
+
+    def _end_server_session(sid, follow_rotation=False):
+        """End a session. follow_rotation (logout only) also ends its replacements.
+
+        A late request with an old cookie must not end the replacement, so
+        expiry checks leave follow_rotation off.
+        """
+        with login_lock:
+            seen = set()
+            while sid and sid not in seen:
+                seen.add(sid)
                 active_sessions.pop(sid, None)
+                if not follow_rotation:
+                    break
+                sid = (rotated_sessions.pop(sid, None) or (None, 0))[0]
 
     def _rotate_server_session(old_sid, now, expires_at):
         """Swap old_sid for a new id in one step. None if old_sid was already logged out."""
@@ -3232,6 +3255,7 @@ def _create_webpanel_app():
             active_sessions.pop(old_sid, None)
             new_sid = secrets.token_urlsafe(32)
             active_sessions[new_sid] = expires_at
+            rotated_sessions[old_sid] = (new_sid, expires_at)
             return new_sid
 
     def _session_still_authorized(now):
@@ -3247,8 +3271,13 @@ def _create_webpanel_app():
             str(session.get('cred_token') or ""), cur_token
         )
 
-    def _session_gone_response():
+    def _session_gone_response(saved=False):
         session.clear()
+        if saved:
+            return jsonify({
+                "error": "Config saved, including the new login details, but your session ended. Log in again with the new details.",
+                "saved": True,
+            }), 401
         return jsonify({"error": "Session expired"}), 401
 
     migrated_hashes = {}
@@ -3443,7 +3472,10 @@ def _create_webpanel_app():
 
     @app.route("/logout", methods=["GET", "POST"])
     def logout_page():
-        _end_server_session(session.get('sid'))
+        # Same lock as config saves: a logout cannot land between a save's
+        # session check and its session rotation.
+        with config_lock:
+            _end_server_session(session.get('sid'), follow_rotation=True)
         session.clear()
         if request.is_json:
             return jsonify({"success": True})
@@ -3491,8 +3523,8 @@ def _create_webpanel_app():
                 login_time = float(session.get('login_time') or now)
                 new_sid = _rotate_server_session(session.get('sid'), now, login_time + session_lifetime)
                 if new_sid is None:
-                    # Logged out while saving: the change is stored, but no new session.
-                    return _session_gone_response()
+                    # Session ended while saving: the change is stored, but no new session.
+                    return _session_gone_response(saved=True)
         wp_saved = validated.get("webpanel") or {}
         session['user'] = str(wp_saved.get("username") or "admin")
         session['cred_token'] = new_token

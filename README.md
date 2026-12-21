@@ -327,7 +327,7 @@ filebrowser:
   port: 8082
   state_dir: /var/lib/multidisk-filebalancer/filebrowser
   username: admin
-  password: changeme123456
+  password: 'choose a strong password'   # min. 12 characters; asked at start if empty
   credentials_initialized: false
 ```
 
