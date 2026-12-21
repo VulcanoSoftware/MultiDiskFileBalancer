@@ -1014,7 +1014,12 @@ async function boot() {
   if (logoutBtn) {
     logoutBtn.addEventListener("click", async () => {
       try {
-        const res = await fetch("/logout", { method: "POST" });
+        // JSON request: /logout answers with JSON instead of redirecting.
+        const res = await fetch("/logout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
       } catch (e) {
         alert(`Log out failed: ${String(e.message || e)}. Please try again.`);

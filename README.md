@@ -147,7 +147,8 @@ A built-in web UI served by Flask at `http://<host>:5000` (configurable).
 - Accessible via `/` or `/panel`
 - Configured via the `webpanel` section in `config.yml`
 - **Login required:** sessions end after 30 minutes (or 30 minutes of inactivity); 5 failed logins lock a client out for 15 minutes
-- **Password:** asked on first start, or put `password: 'your password'` under `webpanel` in `config.yml` (at least 8 characters, not `changeme`). It is replaced by a `password_hash` on the next start or login, so `config.yml` never keeps the plain password
+- **Password:** asked on first start, or put `password: 'your password'` under `webpanel` in `config.yml` (at least 8 characters, not `changeme`). On the next start or login it is replaced by a `password_hash`. If `config.yml` is read-only, the plain password stays in the file (a warning is logged), so keep `config.yml` readable only for you
+- **WebDAV / SFTP:** the panel refuses to save either service as enabled without a password
 - **Remote access:** the panel speaks plain HTTP. Outside your local network, put it behind a reverse proxy with HTTPS
 
 ---

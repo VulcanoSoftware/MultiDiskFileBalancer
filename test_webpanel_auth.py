@@ -338,6 +338,8 @@ def test_restoring_old_password_does_not_revive_sessions(app, config_file):
     other = app.test_client()
     _login(other)
     _write_config(config_file, username=USERNAME, password="third password!")
+    assert app.test_client().get('/login').status_code == 200  # any request notices the change
+    assert _login(app.test_client(), USERNAME, "third password!").status_code == 200
     _write_config(config_file, username=USERNAME, password=PASSWORD)
     assert other.get('/api/stats').status_code == 401
 
@@ -408,3 +410,98 @@ def test_new_login_ends_previous_session_of_same_browser(client):
         sess.clear()
         sess.update(first)
     assert client.get('/api/stats').status_code == 401
+
+
+# Second CodeRabbit review
+
+
+def test_enabling_service_without_password_is_refused(client, config_file):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["webdav_server"].pop("password")
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["webdav_server"]["enabled"] = True
+    res = client.put('/api/config', json={"config": cfg})
+    assert res.status_code == 400
+    assert "WebDAV" in res.get_json()["error"]
+
+
+def test_blank_service_password_gets_no_default(client, config_file):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["sftp_server"].pop("password")
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+    saved = _read_config(config_file)
+    assert "password" not in saved["sftp_server"]
+    assert saved["webdav_server"]["password"] == "dav-secret-123"
+
+
+def test_login_works_when_config_is_read_only(app, config_file, monkeypatch):
+    def refuse(_cfg):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(mdfb, "_save_config_to_disk", refuse)
+    client = app.test_client()
+    assert _login(client).status_code == 200
+    for _ in range(3):
+        assert client.get('/api/stats').status_code == 200
+
+
+def test_credential_change_rotates_session_id(app, config_file):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    cfg = me.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = "a brand new password"
+    assert me.put('/api/config', json={"config": cfg}).status_code == 200
+    with me.session_transaction() as sess:
+        new_cookie = dict(sess)
+    assert new_cookie["sid"] != old_cookie["sid"]
+    assert new_cookie["login_time"] == old_cookie["login_time"]
+
+    # A request still carrying the old cookie fails...
+    late = app.test_client()
+    with late.session_transaction() as sess:
+        sess.update(old_cookie)
+    assert late.get('/api/stats').status_code == 401
+    # ...without logging out the browser that changed the password.
+    assert me.get('/api/stats').status_code == 200
+
+
+def test_json_logout_does_not_redirect(client):
+    _login(client)
+    res = client.post('/logout', json={})
+    assert res.status_code == 200
+    assert res.get_json() == {"success": True}
+
+
+def test_config_save_is_atomic(tmp_path, monkeypatch):
+    import os
+    path = tmp_path / "config.yml"
+    path.write_text("old: true\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    monkeypatch.setattr(mdfb, "config_path", str(path))
+    mdfb._save_config_to_disk({"new": True})
+    assert yaml.safe_load(path.read_text(encoding="utf-8")) == {"new": True}
+    assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
+    assert [p.name for p in tmp_path.iterdir()] == ["config.yml"]
+
+
+def test_startup_hashes_plain_password_with_panel_disabled(config_file):
+    _write_config(config_file, username=USERNAME, password=PASSWORD, enabled=False)
+    mdfb._ensure_webpanel_login(_read_config(config_file), "")
+    assert _stored_secret_matches(config_file, PASSWORD)
+
+
+def test_validation_error_message_is_returned(client):
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["disks"] = []
+    res = client.put('/api/config', json={"config": cfg})
+    assert res.status_code == 400
+    assert res.get_json()["error"] == "disks is required and must contain at least 1 item"
