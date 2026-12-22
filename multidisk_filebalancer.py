@@ -3388,6 +3388,9 @@ def _create_webpanel_app():
         from werkzeug.middleware.proxy_fix import ProxyFix
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_proxies)
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
+    # The session cookie is not sent with requests that other sites start in
+    # the background (forms posted, images, scripts).
+    app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
     # Do not resend the session cookie with every response (see check_auth).
     app.config['SESSION_REFRESH_EACH_REQUEST'] = False
 
@@ -3764,16 +3767,19 @@ def _create_webpanel_app():
             return send_from_directory(current_dir, "login.html")
         return "Login required", 200
 
-    @app.route("/logout", methods=["GET", "POST"])
+    @app.post("/logout")
     def logout_page():
+        # Only a JSON POST ends the session: another site cannot send one
+        # without the browser asking this panel first (CORS preflight), so a
+        # link or form elsewhere cannot log the user out.
+        if not request.is_json:
+            return jsonify({"error": "Log out from the panel."}), 400
         # Same lock as config saves: a logout cannot land between a save's
         # session check and its session rotation.
         with config_lock:
             _end_server_session(session.get('sid'), follow_rotation=True)
         session.clear()
-        if request.is_json:
-            return jsonify({"success": True})
-        return redirect("/login")
+        return jsonify({"success": True})
 
     @app.get("/api/config")
     def api_get_config():

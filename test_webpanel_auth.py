@@ -1179,10 +1179,15 @@ def _fake_filebrowser_start(monkeypatch, tmp_path, config_file, answers):
     monkeypatch.setattr(socket, "create_connection", lambda *a, **k: (_ for _ in ()).throw(OSError("closed")))
     monkeypatch.setattr(mdfb, "print_and_discord", lambda msg, w: calls.append(("log", msg)))
 
+    accounts = set()
+
     def fake_docker(docker_exe, args, timeout=60):
-        calls.append(("docker", list(args)))
+        args = [str(a) for a in args]
+        calls.append(("docker", args))
         if "users" in args and "find" in args:
-            return 1, ""
+            return (0, "found") if args[args.index("find") + 1] in accounts else (1, "")
+        if "users" in args and "add" in args:
+            accounts.add(args[args.index("add") + 1])
         return 0, ""
     monkeypatch.setattr(mdfb, "_docker_run_capture", fake_docker)
     if type(answers) is not list:
@@ -1210,6 +1215,12 @@ def test_filebrowser_start_with_new_password_launches_container(monkeypatch, tmp
     saved = _read_config(config_file)["filebrowser"]
     assert saved["password"] == "a new filebrowser pw"
     assert saved["credentials_initialized"] is True
+    # The account was created with the saved password and then found again.
+    adds = [args for kind, args in calls if kind == "docker" and "users" in args and "add" in args]
+    assert adds and adds[0][adds[0].index("add") + 1:adds[0].index("add") + 3] == ["admin", "a new filebrowser pw"]
+    add_at = calls.index(("docker", adds[0]))
+    assert any(kind == "docker" and "find" in args for kind, args in calls[add_at + 1:])
+    assert any(kind == "log" and "credentials ready" in msg for kind, msg in calls)
 
 
 def test_filebrowser_start_stops_when_panel_saved_during_prompt(monkeypatch, tmp_path, config_file):
@@ -1238,3 +1249,22 @@ def test_filebrowser_start_stops_when_panel_saved_during_prompt(monkeypatch, tmp
                                     Answers([panel_saves_then_answers, "a new filebrowser pw"]))
     assert not _container_started(calls)
     assert _read_config(config_file)["filebrowser"]["username"] == "bob"
+
+
+
+# Thirteenth CodeRabbit review
+
+
+def test_logout_needs_a_json_post(client):
+    _login(client)
+    assert client.get('/logout').status_code == 405
+    assert client.post('/logout', data={}).status_code == 400
+    assert client.get('/api/stats').status_code == 200
+    assert client.post('/logout', json={}).status_code == 200
+    assert client.get('/api/stats').status_code == 401
+
+
+def test_session_cookie_is_same_site_lax(client):
+    res = _login(client)
+    cookie = res.headers.get("Set-Cookie", "")
+    assert "SameSite=Lax" in cookie
