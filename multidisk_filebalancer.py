@@ -2507,6 +2507,7 @@ def _save_config_to_disk(cfg):
     # config.yml read-only: refuse just as a direct write would.
     if os.path.exists(target) and not os.access(target, os.W_OK):
         raise PermissionError(errno.EACCES, "config.yml is read-only", target)
+    _remove_orphan_config_temp_files(target_dir)
     # mkstemp creates the file with mode 0600 and an unpredictable name,
     # before any secret is written to it.
     fd, tmp_path = tempfile.mkstemp(prefix=".config.yml.", suffix=".tmp", dir=target_dir)
@@ -2523,6 +2524,32 @@ def _save_config_to_disk(cfg):
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+_CONFIG_TEMP_ORPHAN_AGE_SECONDS = 300
+
+
+def _remove_orphan_config_temp_files(target_dir):
+    """Delete temporary config copies left by a save that was killed mid-way.
+
+    They may hold passwords. Only files older than a few minutes are removed,
+    so a save running at the same moment keeps its own file.
+    """
+    now = time.time()
+    try:
+        names = os.listdir(target_dir)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith(".config.yml.") and name.endswith(".tmp")):
+            continue
+        path = os.path.join(target_dir, name)
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and now - st.st_mtime > _CONFIG_TEMP_ORPHAN_AGE_SECONDS:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def _copy_config_file_owner_and_mode(target, tmp_path):
@@ -2949,6 +2976,8 @@ WEBPANEL_LOGIN_LOCKOUT_SECONDS = 15 * 60
 # Example password from older docs and generated configs; never accepted.
 _FILEBROWSER_KNOWN_DEFAULTS = {"changeme123456"}
 _SECRET_PASSWORD_SECTIONS = ('filebrowser', 'webdav_server', 'sftp_server')
+# Username each section falls back to when none is set.
+_SECRET_SECTION_DEFAULT_USERS = {'filebrowser': 'admin', 'webdav_server': 'admin', 'sftp_server': 'raiduser'}
 # Network services that must not be enabled without a password.
 _SERVICES_REQUIRING_PASSWORD = {'webdav_server': 'WebDAV', 'sftp_server': 'SFTP'}
 
@@ -3057,7 +3086,12 @@ def _mask_config_secrets(cfg):
 
 
 def _merge_config_secrets(incoming, on_disk):
-    """An empty password from the browser means 'keep the current one'."""
+    """An empty password from the browser means 'keep the current one'.
+
+    Only for the same account: a stored password is never paired with a
+    different username (for example from a form loaded before the username
+    on disk changed).
+    """
     if not isinstance(incoming, dict):
         return incoming
     on_disk = on_disk if isinstance(on_disk, dict) else {}
@@ -3070,7 +3104,12 @@ def _merge_config_secrets(incoming, on_disk):
         if str(sec.get('password') or "").strip() == "":
             disk_sec = on_disk.get(section) if isinstance(on_disk.get(section), dict) else {}
             disk_pw = str(disk_sec.get('password') or "")
-            if disk_pw:
+            default_user = _SECRET_SECTION_DEFAULT_USERS.get(section, "")
+            same_user = (
+                (str(sec.get('username') or "").strip() or default_user)
+                == (str(disk_sec.get('username') or "").strip() or default_user)
+            )
+            if disk_pw and same_user:
                 sec['password'] = disk_pw
             else:
                 sec.pop('password', None)
@@ -3296,6 +3335,9 @@ def _create_webpanel_app():
                     rotated = incoming_sid in rotated_sessions
                 outgoing_sid = sess.get('sid')
                 if rotated and (not outgoing_sid or outgoing_sid == incoming_sid):
+                    # Skip the cookie, but keep the cache hint the base class adds.
+                    if sess.accessed:
+                        response.vary.add("Cookie")
                     return
             super().save_session(app_, sess, response)
 
@@ -4874,6 +4916,7 @@ def main():
             except Exception:
                 pass
 
+    _remove_orphan_config_temp_files(os.path.dirname(os.path.realpath(config_path)) or ".")
     loaded_config = read_config()
     if loaded_config is None:
         config = {}

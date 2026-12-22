@@ -749,3 +749,53 @@ def test_read_only_config_file_is_not_replaced(tmp_path, monkeypatch):
         mdfb._save_config_to_disk({"webpanel": {"enabled": False}})
     assert path.read_text(encoding="utf-8") == "webpanel:\n  enabled: true\n"
     assert [p.name for p in tmp_path.iterdir()] == ["config.yml"]
+
+
+# Sixth CodeRabbit review
+
+
+def test_skipped_cookie_write_keeps_vary_cookie(app, config_file, monkeypatch):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    _change_password(me)
+    stale = app.test_client()
+    with stale.session_transaction() as sess:
+        sess.update(old_cookie)
+    res = stale.get('/api/stats')
+    assert not _sets_session_cookie(res)
+    assert "Cookie" in res.headers.get("Vary", "")
+
+
+def test_blank_password_is_not_paired_with_another_username():
+    on_disk = {"filebrowser": {"username": "newadmin", "password": "provisioned secret 1"}}
+    incoming = {"filebrowser": {"username": "admin", "password": ""}}
+    merged = mdfb._merge_config_secrets(incoming, on_disk)
+    assert "password" not in merged["filebrowser"]
+    # Same account (also when the default name is left out): password kept.
+    same = mdfb._merge_config_secrets({"filebrowser": {"password": ""}},
+                                      {"filebrowser": {"username": "admin", "password": "provisioned secret 1"}})
+    assert same["filebrowser"]["password"] == "provisioned secret 1"
+    sftp = mdfb._merge_config_secrets({"sftp_server": {"username": "raiduser", "password": ""}},
+                                      {"sftp_server": {"password": "sftp secret 12345"}})
+    assert sftp["sftp_server"]["password"] == "sftp secret 12345"
+
+
+def test_orphaned_temp_config_files_are_removed(tmp_path, monkeypatch):
+    path = tmp_path / "config.yml"
+    path.write_text("settings: {}\n", encoding="utf-8")
+    monkeypatch.setattr(mdfb, "config_path", str(path))
+    old = tmp_path / ".config.yml.abc123.tmp"
+    old.write_text("webdav_server:\n  password: leaked\n", encoding="utf-8")
+    past = time.time() - 3600
+    import os
+    os.utime(old, (past, past))
+    fresh = tmp_path / ".config.yml.def456.tmp"
+    fresh.write_text("in progress\n", encoding="utf-8")
+    other = tmp_path / "notes.tmp"
+    other.write_text("keep\n", encoding="utf-8")
+    mdfb._save_config_to_disk({"settings": {"a": 1}})
+    assert not old.exists()
+    assert fresh.exists() and other.exists()
+    assert _read_config(path) == {"settings": {"a": 1}}
