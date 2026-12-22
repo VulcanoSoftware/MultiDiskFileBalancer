@@ -142,7 +142,7 @@ The result: all files are accessible as if they were on **one single disk**, reg
 A built-in web UI served by Flask at `http://<host>:5000` (configurable).
 
 - **Dashboard:** live stats — files moved, bytes transferred, last action, disk usage charts, insights
-- **Config editor:** view and save `config.yml` directly from the browser
+- **Config editor:** view and save `config.yml` directly from the browser. Saving writes a new file next to `config.yml` and swaps it in, so the program needs write access to the folder. It keeps the file's owner, mode and ACL; if it cannot, the save is refused and `config.yml` stays as it was
 - Uptime display and service status overview
 - Accessible via `/` or `/panel`
 - Configured via the `webpanel` section in `config.yml`

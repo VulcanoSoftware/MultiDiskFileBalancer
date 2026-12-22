@@ -853,16 +853,14 @@ def test_service_with_password_always_names_its_user(client, config_file):
     assert saved["username"] == "admin" and saved["password"] == "dav-secret-123"
 
 
-def test_save_writes_in_place_when_access_rules_cannot_be_copied(tmp_path, monkeypatch):
-    import os
+def test_save_is_refused_when_access_rules_cannot_be_copied(tmp_path, monkeypatch):
     path = tmp_path / "config.yml"
     path.write_text("settings: {}\n", encoding="utf-8")
-    inode = os.stat(path).st_ino
     monkeypatch.setattr(mdfb, "config_path", str(path))
     monkeypatch.setattr(mdfb, "_copy_config_file_owner_and_mode", lambda target, tmp: False)
-    mdfb._save_config_to_disk({"settings": {"a": 1}})
-    assert os.stat(path).st_ino == inode
-    assert _read_config(path) == {"settings": {"a": 1}}
+    with pytest.raises(PermissionError):
+        mdfb._save_config_to_disk({"settings": {"a": 1}})
+    assert path.read_text(encoding="utf-8") == "settings: {}\n"
     assert [p.name for p in tmp_path.iterdir()] == ["config.yml"]
 
 
@@ -883,3 +881,38 @@ def test_acl_is_copied_to_the_new_file(tmp_path, monkeypatch):
         raise OSError("no ACL support")
     monkeypatch.setattr(mdfb.os, "setxattr", refuse, raising=False)
     assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is False
+
+
+def test_acl_lookup_error_is_not_treated_as_no_acl(tmp_path, monkeypatch):
+    import errno
+    target = tmp_path / "config.yml"
+    target.write_text("a: 1\n", encoding="utf-8")
+    tmp = tmp_path / "new.tmp"
+    tmp.write_text("a: 2\n", encoding="utf-8")
+
+    def fail(err):
+        def listxattr(p):
+            raise OSError(err, "listxattr failed")
+        return listxattr
+    monkeypatch.setattr(mdfb.os, "listxattr", fail(errno.EIO), raising=False)
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is False
+    monkeypatch.setattr(mdfb.os, "listxattr", fail(errno.EOPNOTSUPP), raising=False)
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is True
+
+
+def test_retired_session_can_reach_the_login_form(app, config_file):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    _change_password(me)
+    # A browser whose save reply was lost still holds the old cookie.
+    lost = app.test_client()
+    with lost.session_transaction() as sess:
+        sess.update(old_cookie)
+    res = lost.get('/login')
+    assert res.status_code == 200
+    assert lost.post('/login', json={"username": USERNAME, "password": "a brand new password"}).status_code == 200
+    assert lost.get('/api/stats').status_code == 200
+    # A valid session still skips the form.
+    assert me.get('/login').status_code == 302

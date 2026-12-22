@@ -2514,13 +2514,11 @@ def _save_config_to_disk(cfg):
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             _write_config_stream(cfg, f)
-        if _copy_config_file_owner_and_mode(target, tmp_path):
-            os.replace(tmp_path, target)
-        else:
-            # The new file cannot get the same owner, mode or ACL. Write the
-            # existing file in place instead, so its access rules stay as they are.
-            with open(target, 'w', encoding='utf-8') as f:
-                _write_config_stream(cfg, f)
+        if not _copy_config_file_owner_and_mode(target, tmp_path):
+            # The new file cannot get the same owner, mode or ACL: leave
+            # config.yml untouched rather than change who may read it.
+            raise PermissionError(errno.EPERM, "cannot keep the owner, mode or ACL of config.yml", target)
+        os.replace(tmp_path, target)
     finally:
         if os.path.exists(tmp_path):
             try:
@@ -2562,6 +2560,7 @@ def _write_config_stream(cfg, f):
 
 
 _POSIX_ACL_XATTRS = ("system.posix_acl_access",)
+_XATTR_UNSUPPORTED_ERRNOS = {getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP") if hasattr(errno, n)}
 
 
 def _copy_config_file_owner_and_mode(target, tmp_path):
@@ -2582,7 +2581,9 @@ def _copy_config_file_owner_and_mode(target, tmp_path):
     if hasattr(os, "listxattr"):
         try:
             names = [n for n in os.listxattr(target) if n in _POSIX_ACL_XATTRS]
-        except OSError:
+        except OSError as exc:
+            if exc.errno not in _XATTR_UNSUPPORTED_ERRNOS:
+                return False
             names = []  # file system without extended attributes: no ACL to keep
         try:
             for name in names:
@@ -3614,7 +3615,10 @@ def _create_webpanel_app():
                     return send_from_directory(current_dir, "login.html"), 401
                 return "Invalid username or password", 401
 
-        if session.get("authenticated"):
+        # Only a session that is still valid skips the form; a retired one
+        # (for example after a password change whose reply never arrived)
+        # must be able to log in again.
+        if session.get("authenticated") and _server_session_valid(session.get('sid'), time.time()):
             return redirect("/panel")
         if os.path.exists(os.path.join(current_dir, "login.html")):
             return send_from_directory(current_dir, "login.html")
