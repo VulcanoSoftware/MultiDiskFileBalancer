@@ -1049,11 +1049,13 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     cfg_fb["state_dir"] = state_dir
                     cfg["filebrowser"] = cfg_fb
                     _save_config_to_disk(cfg)
+                    # From now on our own saved details are the expected ones.
+                    fb_snapshot = dict(cfg_fb)
         except _ConfigChangedMeanwhile:
             print_and_discord("Filebrowser: its settings were changed in config.yml (web panel) while starting. Not started now; restart to use the new settings.", webhook_url)
             return
         except Exception:
-            pass
+            print_and_discord("Filebrowser: the account was set up, but saving it to config.yml failed. You may be asked for it again on the next start.", webhook_url)
         rc_verify, out_verify = _docker_run_filebrowser_cli(["users", "find", username, "-d", db_path_in_container], timeout=60)
         if rc_verify == 0:
             print_and_discord(f"Filebrowser credentials ready. Log in with user: {username}", webhook_url)
@@ -3699,8 +3701,8 @@ def _create_webpanel_app():
                 data = request.form
             if not hasattr(data, "get"):
                 return jsonify({"error": "Send username and password."}), 400
-            username = data.get("username") or ""
-            password = data.get("password") or ""
+            username = data.get("username", "")
+            password = data.get("password", "")
             if not isinstance(username, str) or not isinstance(password, str):
                 return jsonify({"error": "Send username and password as text."}), 400
             username = username.strip()
@@ -3795,7 +3797,12 @@ def _create_webpanel_app():
         if not isinstance(cfg, dict):
             return jsonify({"error": "config is required"}), 400
         incoming_wp = dict(cfg.get("webpanel") or {}) if isinstance(cfg.get("webpanel"), dict) else {}
-        new_pass = str(incoming_wp.pop("password", "") or "").strip()
+        raw_pass = incoming_wp.pop("password", "")
+        if raw_pass is None:
+            raw_pass = ""
+        if not isinstance(raw_pass, str):
+            return jsonify({"error": "The password must be text."}), 400
+        new_pass = raw_pass.strip()
         incoming_wp.pop("password_hash", None)  # never accepted from the browser
         if new_pass:
             problem = _webpanel_pass_problem(new_pass)

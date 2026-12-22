@@ -1145,3 +1145,96 @@ def test_first_run_config_file_is_private(tmp_path):
     finally:
         os.umask(old)
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+# Twelfth CodeRabbit review
+
+
+@pytest.mark.parametrize("field", [None, False, 0, [], {}])
+def test_login_with_falsey_non_text_fields_is_refused(client, field):
+    assert client.post('/login', json={"username": field, "password": PASSWORD}).status_code == 400
+    assert client.post('/login', json={"username": USERNAME, "password": field}).status_code == 400
+
+
+def test_config_save_with_non_text_password_is_refused(client, config_file):
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = 12345678
+    assert client.put('/api/config', json={"config": cfg}).status_code == 400
+    assert _stored_secret_matches(config_file, PASSWORD)
+
+
+def _fake_filebrowser_start(monkeypatch, tmp_path, config_file, answers):
+    """Run start_filebrowser_docker with Docker replaced; returns the docker calls."""
+    import os
+    calls = []
+    mount = tmp_path / "mnt"
+    mount.mkdir()
+    monkeypatch.setattr(os.path, "ismount", lambda p: True)
+    monkeypatch.setattr(mdfb, "_install_docker_if_missing", lambda w: (True, False, "docker"))
+    monkeypatch.setattr(mdfb, "_ensure_docker_daemon_running", lambda d, w: True)
+    monkeypatch.setattr(mdfb, "_selinux_enforcing", lambda: False)
+    monkeypatch.setattr(mdfb.time, "sleep", lambda s: None)
+    import socket
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: (_ for _ in ()).throw(OSError("closed")))
+    monkeypatch.setattr(mdfb, "print_and_discord", lambda msg, w: calls.append(("log", msg)))
+
+    def fake_docker(docker_exe, args, timeout=60):
+        calls.append(("docker", list(args)))
+        if "users" in args and "find" in args:
+            return 1, ""
+        return 0, ""
+    monkeypatch.setattr(mdfb, "_docker_run_capture", fake_docker)
+    if type(answers) is not list:
+        answers = answers if isinstance(answers, list) else list(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt="": answers.pop(0))
+    fb = dict(_read_config(config_file)["filebrowser"])
+    mdfb.start_filebrowser_docker(fb, str(mount), "")
+    return calls
+
+
+def _container_started(calls):
+    return any(kind == "docker" and args[:2] == ["run", "-d"] for kind, args in calls)
+
+
+def test_filebrowser_start_with_new_password_launches_container(monkeypatch, tmp_path, config_file):
+    cfg = _read_config(config_file)
+    cfg["filebrowser"].update({"enabled": True, "username": "admin", "password": "",
+                               "state_dir": str(tmp_path / "fb"), "credentials_initialized": False,
+                               "image": "filebrowser/filebrowser:v2.0.0"})
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f)
+    calls = _fake_filebrowser_start(monkeypatch, tmp_path, config_file,
+                                    ["a new filebrowser pw", "a new filebrowser pw"])
+    assert _container_started(calls), calls
+    saved = _read_config(config_file)["filebrowser"]
+    assert saved["password"] == "a new filebrowser pw"
+    assert saved["credentials_initialized"] is True
+
+
+def test_filebrowser_start_stops_when_panel_saved_during_prompt(monkeypatch, tmp_path, config_file):
+    cfg = _read_config(config_file)
+    cfg["filebrowser"].update({"enabled": True, "username": "admin", "password": "",
+                               "state_dir": str(tmp_path / "fb"), "credentials_initialized": False,
+                               "image": "filebrowser/filebrowser:v2.0.0"})
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f)
+
+    def panel_saves_then_answers():
+        # The web panel saves another account while the prompt waits.
+        disk = _read_config(config_file)
+        disk["filebrowser"]["username"] = "bob"
+        disk["filebrowser"]["password"] = "bobs password 123"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.safe_dump(disk, f)
+        return "a new filebrowser pw"
+
+    class Answers(list):
+        def pop(self, i=0):
+            item = super().pop(i)
+            return item() if callable(item) else item
+
+    calls = _fake_filebrowser_start(monkeypatch, tmp_path, config_file,
+                                    Answers([panel_saves_then_answers, "a new filebrowser pw"]))
+    assert not _container_started(calls)
+    assert _read_config(config_file)["filebrowser"]["username"] == "bob"
