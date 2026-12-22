@@ -3445,7 +3445,7 @@ def _create_webpanel_app():
         with login_lock:
             for old_sid in [k for k, exp in active_sessions.items() if exp <= now]:
                 active_sessions.pop(old_sid, None)
-            for old_sid in [k for k, (_new, exp) in rotated_sessions.items() if exp <= now]:
+            for old_sid in [k for k, (_new, exp, _at) in rotated_sessions.items() if exp <= now]:
                 rotated_sessions.pop(old_sid, None)
             active_sessions[sid] = expires_at if expires_at is not None else now + session_lifetime
         return sid
@@ -3462,9 +3462,12 @@ def _create_webpanel_app():
                 return False
             return True
 
-    # old session id -> the id that replaced it after a password change, so a
-    # logout sent with the old cookie also ends the replacement.
+    # old session id -> (replacement id, its expiry, rotation time), so a
+    # logout sent with the old cookie also ends the replacement. Only for a
+    # short while: long after the change, an old cookie is just a stale copy
+    # and must not be able to end the new session.
     rotated_sessions = {}
+    rotation_logout_window = 60  # seconds
 
     def _end_server_session(sid, follow_rotation=False):
         """End a session. follow_rotation (logout only) also ends its replacements.
@@ -3479,7 +3482,8 @@ def _create_webpanel_app():
                 active_sessions.pop(sid, None)
                 if not follow_rotation:
                     break
-                sid = (rotated_sessions.pop(sid, None) or (None, 0))[0]
+                new_sid, _exp, rotated_at = rotated_sessions.pop(sid, None) or (None, 0, 0)
+                sid = new_sid if time.time() - rotated_at <= rotation_logout_window else None
 
     def _rotate_server_session(old_sid, now, expires_at):
         """Swap old_sid for a new id in one step. None if old_sid was already logged out."""
@@ -3490,7 +3494,7 @@ def _create_webpanel_app():
             active_sessions.pop(old_sid, None)
             new_sid = secrets.token_urlsafe(32)
             active_sessions[new_sid] = expires_at
-            rotated_sessions[old_sid] = (new_sid, expires_at)
+            rotated_sessions[old_sid] = (new_sid, expires_at, now)
             return new_sid
 
     class _RotationAwareSessionInterface(SecureCookieSessionInterface):

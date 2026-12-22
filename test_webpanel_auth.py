@@ -1282,3 +1282,23 @@ def test_cross_site_login_is_refused_without_counting(client):
     res = client.post('/login', json={"username": USERNAME, "password": PASSWORD},
                       headers={"Sec-Fetch-Site": "same-origin"})
     assert res.status_code == 200
+
+
+# Fifteenth CodeRabbit review
+
+
+def test_old_cookie_cannot_end_replacement_long_after_rotation(app, config_file, monkeypatch):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    cfg = me.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = "a brand new password"
+    assert me.put('/api/config', json={"config": cfg}).status_code == 200
+    later = time.time() + 120
+    monkeypatch.setattr(mdfb.time, "time", lambda: later)
+    stale = app.test_client()
+    with stale.session_transaction() as sess:
+        sess.update(old_cookie)
+    stale.post('/logout', json={})
+    assert me.get('/api/stats').status_code == 200
