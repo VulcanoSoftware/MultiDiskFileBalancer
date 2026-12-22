@@ -913,7 +913,8 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     cfg["filebrowser"] = cfg_fb
                     _save_config_to_disk(cfg)
         except _ConfigChangedMeanwhile:
-            print_and_discord("Filebrowser: config.yml was changed meanwhile (web panel); not overwriting the Filebrowser settings there.", webhook_url)
+            print_and_discord("Filebrowser: its settings were changed in config.yml (web panel) while starting. Not started now; restart to use the new settings.", webhook_url)
+            return
         except Exception:
             pass
 
@@ -1049,7 +1050,8 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     cfg["filebrowser"] = cfg_fb
                     _save_config_to_disk(cfg)
         except _ConfigChangedMeanwhile:
-            print_and_discord("Filebrowser: config.yml was changed meanwhile (web panel); not overwriting the Filebrowser settings there.", webhook_url)
+            print_and_discord("Filebrowser: its settings were changed in config.yml (web panel) while starting. Not started now; restart to use the new settings.", webhook_url)
+            return
         except Exception:
             pass
         rc_verify, out_verify = _docker_run_filebrowser_cli(["users", "find", username, "-d", db_path_in_container], timeout=60)
