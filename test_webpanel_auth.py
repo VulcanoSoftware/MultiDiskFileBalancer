@@ -1073,3 +1073,75 @@ def test_filebrowser_start_stops_when_panel_changed_the_account(config_file, mon
     snapshot = {"username": "admin", "password": "", "state_dir": ""}
     assert mdfb._filebrowser_superseded(snapshot, "/srv/old") is True
     assert mdfb._filebrowser_superseded(dict(cfg_on_disk["filebrowser"]), "/srv/new") is False
+
+
+# Eleventh CodeRabbit review
+
+
+@pytest.mark.parametrize("body", [[], "text", 5, {"username": ["a"], "password": "x"}, {"username": "a", "password": 7}])
+def test_login_with_wrong_body_types_is_refused(client, body):
+    assert client.post('/login', json=body).status_code == 400
+
+
+def test_login_form_still_works(client):
+    res = client.post('/login', data={"username": USERNAME, "password": PASSWORD})
+    assert res.status_code in (200, 302, 303)
+    assert client.get('/api/stats').status_code == 200
+
+
+@pytest.mark.parametrize("body", [[], "text", 5])
+def test_config_save_with_wrong_body_type_is_refused(client, body):
+    _login(client)
+    assert client.put('/api/config', json=body).status_code == 400
+
+
+def _lock_out_from(client, addr, forwarded=None):
+    headers = {"X-Forwarded-For": forwarded} if forwarded else {}
+    for _ in range(mdfb.WEBPANEL_LOGIN_MAX_FAILURES):
+        client.post('/login', json={"username": USERNAME, "password": "wrong"},
+                    environ_base={"REMOTE_ADDR": addr}, headers=headers)
+
+
+def test_forwarded_header_is_ignored_without_trusted_proxy(client):
+    _lock_out_from(client, "10.0.0.9", forwarded="1.1.1.1")
+    res = client.post('/login', json={"username": USERNAME, "password": PASSWORD},
+                      environ_base={"REMOTE_ADDR": "10.0.0.9"}, headers={"X-Forwarded-For": "2.2.2.2"})
+    assert res.status_code == 429
+
+
+def test_trusted_proxy_separates_clients_for_the_login_limit(config_file):
+    cfg = _read_config(config_file)
+    cfg["webpanel"]["trusted_proxies"] = 1
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f)
+    client = _create_webpanel_app().test_client()
+    _lock_out_from(client, "10.0.0.9", forwarded="1.1.1.1")
+    blocked = client.post('/login', json={"username": USERNAME, "password": PASSWORD},
+                          environ_base={"REMOTE_ADDR": "10.0.0.9"}, headers={"X-Forwarded-For": "1.1.1.1"})
+    assert blocked.status_code == 429
+    other = client.application.test_client()
+    res = other.post('/login', json={"username": USERNAME, "password": PASSWORD},
+                     environ_base={"REMOTE_ADDR": "10.0.0.9"}, headers={"X-Forwarded-For": "2.2.2.2"})
+    assert res.status_code == 200
+
+
+def test_running_filebrowser_with_old_example_password_allows_other_saves(client, config_file):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["filebrowser"].update({"enabled": True, "password": "changeme123456", "credentials_initialized": True})
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+
+
+def test_first_run_config_file_is_private(tmp_path):
+    import os
+    import stat
+    old = os.umask(0o022)
+    try:
+        path = tmp_path / "config.yml"
+        mdfb.save_config_if_missing({"src": "/src", "disks": []}, config_path=str(path))
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600

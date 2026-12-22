@@ -1076,6 +1076,12 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
     except Exception:
         pass
 
+    if _filebrowser_superseded(fb_snapshot, state_dir):
+        # Changed in the web panel while the account was being set up: do not
+        # start a container for the old details.
+        print_and_discord("Filebrowser: its account or folder was changed in config.yml while starting. Not started now; restart to use the new settings.", webhook_url)
+        return
+
     _, existing = _docker_run_capture(
         docker_exe,
         ["ps", "-a", "--filter", f"name=^{container_name}$", "--format", "{{.Names}}"],
@@ -2525,6 +2531,9 @@ def save_config_if_missing(config_data, config_path=config_path):
     lines.append(f"  username: {_yaml_single_quoted(webpanel_username)}")
     lines.append(f"  password_hash: {_yaml_single_quoted(webpanel_secret_hash)}")
 
+    # Create the file readable only for its owner before it gets the password hash.
+    os.close(os.open(config_path, os.O_WRONLY | os.O_CREAT, 0o600))
+    os.chmod(config_path, 0o600)
     with open(config_path, 'w', encoding='utf-8') as config_file:
         config_file.write("\n".join(lines) + "\n")
 
@@ -2802,6 +2811,7 @@ def _normalize_config_for_runtime(cfg):
         'port': _coerce_int(webpanel.get('port', 5000), default=5000, min_value=1, max_value=65535),
         'username': str(webpanel.get('username') or 'admin').strip() or 'admin',
         'password_hash': str(webpanel.get('password_hash') or '').strip(),
+        'trusted_proxies': _coerce_int(webpanel.get('trusted_proxies', 0), default=0, min_value=0, max_value=5),
     }
     # A plain 'password' is only kept as input: it is hashed and removed on load.
     plain = str(webpanel.get('password') or '').strip()
@@ -3365,6 +3375,14 @@ def _save_config_quietly(cfg, webhook_url):
 def _create_webpanel_app():
     app = Flask(__name__)
     app.secret_key = os.urandom(32)
+    _startup_wp = (_load_config_from_disk() or {}).get("webpanel")
+    trusted_proxies = _coerce_int((_startup_wp or {}).get("trusted_proxies", 0) if isinstance(_startup_wp, dict) else 0,
+                                  default=0, min_value=0, max_value=5)
+    if trusted_proxies:
+        # Behind that many reverse proxies, the client address for the login
+        # limit comes from their X-Forwarded-For header (only then).
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_proxies)
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
     # Do not resend the session cookie with every response (see check_auth).
     app.config['SESSION_REFRESH_EACH_REQUEST'] = False
@@ -3577,7 +3595,17 @@ def _create_webpanel_app():
             return {"error": (jsonify({"error": f"Enter the {' and '.join(account_changes)} password again when you change its username or data folder."}), 400)}
         cfg = _merge_config_secrets(cfg, disk_cfg)
         fb_merged = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
-        if _coerce_bool(fb_merged.get("enabled", True), True) and str(fb_merged.get("password") or "").strip():
+        disk_fb = disk_cfg.get("filebrowser") if isinstance(disk_cfg, dict) and isinstance(disk_cfg.get("filebrowser"), dict) else {}
+        fb_already_running = (
+            _coerce_bool(disk_fb.get("enabled", True), True)
+            and _coerce_bool(fb_merged.get("credentials_initialized", False), False)
+        )
+        # The stored password is only used to set up the Filebrowser account.
+        # An installation that is already on and set up keeps working, so other
+        # settings can still be saved; turning it on or setting it up needs a
+        # usable password.
+        if (_coerce_bool(fb_merged.get("enabled", True), True) and not fb_already_running
+                and str(fb_merged.get("password") or "").strip()):
             if _filebrowser_check_password(fb_merged.get("password"))[1]:
                 return {"error": (jsonify({"error": "The stored Filebrowser password is too short or the example password. Enter a new one (at least 12 characters) to enable Filebrowser."}), 400)}
         missing = _services_missing_password(cfg)
@@ -3664,9 +3692,17 @@ def _create_webpanel_app():
     @app.route("/login", methods=["GET", "POST"])
     def login_page():
         if request.method == "POST":
-            data = request.get_json(silent=True) or request.form
-            username = (data.get("username") or "").strip()
-            password = (data.get("password") or "").strip()
+            data = request.get_json(silent=True)
+            if data is None:
+                data = request.form
+            if not hasattr(data, "get"):
+                return jsonify({"error": "Send username and password."}), 400
+            username = data.get("username") or ""
+            password = data.get("password") or ""
+            if not isinstance(username, str) or not isinstance(password, str):
+                return jsonify({"error": "Send username and password as text."}), 400
+            username = username.strip()
+            password = password.strip()
 
             now = time.time()
             client = _client_key()
@@ -3750,7 +3786,9 @@ def _create_webpanel_app():
 
     @app.put("/api/config")
     def api_put_config():
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "config is required"}), 400
         cfg = body.get("config")
         if not isinstance(cfg, dict):
             return jsonify({"error": "config is required"}), 400

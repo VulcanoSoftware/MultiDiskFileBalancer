@@ -150,7 +150,7 @@ A built-in web UI served by Flask at `http://<host>:5000` (configurable).
 - **Password:** asked on first start, or put `password: 'your password'` under `webpanel` in `config.yml` (at least 8 characters, not `changeme`; a shorter one is ignored and you are asked again). On the next start or login it is replaced by a `password_hash`. If `config.yml` is read-only, the plain password stays in the file (a warning is logged), so keep `config.yml` readable only for you
 - **Going back to an older version:** older versions do not know the login settings: they print them in their startup log and drop them when their panel saves `config.yml`. Before downgrading, move `webpanel.username`, `webpanel.password_hash` and any plain `webpanel.password` out of `config.yml` into a copy only you can read, and put them back before you upgrade again (otherwise you are asked for a new password on the next start). If an older version already ran with them in the file, delete its startup log and choose a new panel password
 - **WebDAV / SFTP:** the panel refuses to save either service as enabled without a password
-- **Remote access:** the panel speaks plain HTTP. Outside your local network, put it behind a reverse proxy with HTTPS
+- **Remote access:** the panel speaks plain HTTP. Outside your local network, put it behind a reverse proxy with HTTPS. The login limit counts failed attempts per client address; behind a reverse proxy every user has the proxy's address, so set `trusted_proxies` under `webpanel` to the number of proxies in front of the panel (usually `1`). Only do that when the panel cannot be reached directly, because the client address is then taken from the `X-Forwarded-For` header
 
 ---
 
