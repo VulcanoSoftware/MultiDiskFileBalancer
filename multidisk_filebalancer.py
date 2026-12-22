@@ -2559,38 +2559,60 @@ def _write_config_stream(cfg, f):
     os.fsync(f.fileno())
 
 
-_POSIX_ACL_XATTRS = ("system.posix_acl_access",)
+# Extended attributes that decide who may read a file: POSIX and NFSv4 ACLs
+# and the SELinux label.
+_ACCESS_XATTRS = ("system.posix_acl_access", "system.nfs4_acl", "security.selinux")
 _XATTR_UNSUPPORTED_ERRNOS = {getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP") if hasattr(errno, n)}
 
 
-def _copy_config_file_owner_and_mode(target, tmp_path):
-    """Give the new file the owner, group, mode and ACL of the file it replaces.
+def _read_access_xattrs(path):
+    """{name: value} of the access-control attributes of path, or None on an error.
 
-    Returns False if that is not possible; the caller then keeps the old file.
+    A file system without extended attributes counts as having none.
+    """
+    if not hasattr(os, "listxattr"):
+        return {}
+    try:
+        names = [n for n in os.listxattr(path) if n in _ACCESS_XATTRS]
+        return {n: os.getxattr(path, n) for n in names}
+    except OSError as exc:
+        if exc.errno in _XATTR_UNSUPPORTED_ERRNOS:
+            return {}
+        return None
+
+
+def _copy_config_file_owner_and_mode(target, tmp_path):
+    """Give the new file exactly the owner, group, mode and access attributes of the old one.
+
+    The ACL is set before the final mode, so the new file never allows more
+    than the old one. Returns False if the result cannot be made to match;
+    the caller then keeps the old file.
     """
     try:
         st = os.stat(target)
-    except OSError:
+    except FileNotFoundError:
         return True  # new config file: keep mode 0600
+    except OSError:
+        return False
+    want = _read_access_xattrs(target)
+    have = _read_access_xattrs(tmp_path)
+    if want is None or have is None:
+        return False
     try:
         if hasattr(os, "chown") and (st.st_uid, st.st_gid) != (os.getuid(), os.getgid()):
             os.chown(tmp_path, st.st_uid, st.st_gid)
+        for name in sorted(set(want) | set(have)):
+            if name not in want:
+                os.removexattr(tmp_path, name)  # e.g. a default ACL inherited from the folder
+            elif have.get(name) != want[name]:
+                os.setxattr(tmp_path, name, want[name])
         os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        new_st = os.stat(tmp_path)
     except OSError:
         return False
-    if hasattr(os, "listxattr"):
-        try:
-            names = [n for n in os.listxattr(target) if n in _POSIX_ACL_XATTRS]
-        except OSError as exc:
-            if exc.errno not in _XATTR_UNSUPPORTED_ERRNOS:
-                return False
-            names = []  # file system without extended attributes: no ACL to keep
-        try:
-            for name in names:
-                os.setxattr(tmp_path, name, os.getxattr(target, name))
-        except OSError:
-            return False
-    return True
+    same_owner = (new_st.st_uid, new_st.st_gid) == (st.st_uid, st.st_gid)
+    same_mode = stat.S_IMODE(new_st.st_mode) == stat.S_IMODE(st.st_mode)
+    return same_owner and same_mode and _read_access_xattrs(tmp_path) == want
 
 
 def _coerce_int(value, default=None, min_value=None, max_value=None):
@@ -3478,6 +3500,11 @@ def _create_webpanel_app():
             incoming_wp["password_hash"] = old_hash
         cfg = dict(cfg)
         cfg["webpanel"] = incoming_wp
+        fb_new_pw = cfg.get("filebrowser", {}).get("password") if isinstance(cfg.get("filebrowser"), dict) else None
+        if str(fb_new_pw or "").strip():
+            _fb_pw, fb_problem = _filebrowser_check_password(fb_new_pw)
+            if fb_problem:
+                return {"error": (jsonify({"error": "The Filebrowser password must have at least 12 characters and must not be the example password."}), 400)}
         account_changes = _secret_account_changes(cfg, disk_cfg)
         if account_changes:
             return {"error": (jsonify({"error": f"Enter the {' and '.join(account_changes)} password again when you change its username or data folder."}), 400)}

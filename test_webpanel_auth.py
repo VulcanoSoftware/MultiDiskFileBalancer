@@ -864,23 +864,95 @@ def test_save_is_refused_when_access_rules_cannot_be_copied(tmp_path, monkeypatc
     assert [p.name for p in tmp_path.iterdir()] == ["config.yml"]
 
 
+class _FakeXattrs:
+    """In-memory extended attributes, so ACL handling can be tested without a real ACL file system."""
+
+    def __init__(self, monkeypatch, store, fail_set=False):
+        self.store = store
+        self.fail_set = fail_set
+        monkeypatch.setattr(mdfb.os, "listxattr", lambda p: list(self.store.get(str(p), {})), raising=False)
+        monkeypatch.setattr(mdfb.os, "getxattr", lambda p, n: self.store[str(p)][n], raising=False)
+        monkeypatch.setattr(mdfb.os, "setxattr", self.set, raising=False)
+        monkeypatch.setattr(mdfb.os, "removexattr", lambda p, n: self.store[str(p)].pop(n), raising=False)
+
+    def set(self, p, n, v):
+        if self.fail_set:
+            raise OSError("no ACL support")
+        self.store.setdefault(str(p), {})[n] = v
+
+
 def test_acl_is_copied_to_the_new_file(tmp_path, monkeypatch):
-    import os
     target = tmp_path / "config.yml"
     target.write_text("a: 1\n", encoding="utf-8")
     tmp = tmp_path / "new.tmp"
     tmp.write_text("a: 2\n", encoding="utf-8")
-    copied = {}
-    monkeypatch.setattr(mdfb.os, "listxattr", lambda p: ["user.other", "system.posix_acl_access"], raising=False)
-    monkeypatch.setattr(mdfb.os, "getxattr", lambda p, n: b"acl-bytes", raising=False)
-    monkeypatch.setattr(mdfb.os, "setxattr", lambda p, n, v: copied.__setitem__(n, (p, v)), raising=False)
+    store = {str(target): {"user.other": b"x", "system.posix_acl_access": b"acl-bytes"}, str(tmp): {}}
+    fake = _FakeXattrs(monkeypatch, store)
     assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is True
-    assert copied == {"system.posix_acl_access": (str(tmp), b"acl-bytes")}
+    assert store[str(tmp)] == {"system.posix_acl_access": b"acl-bytes"}
 
-    def refuse(p, n, v):
-        raise OSError("no ACL support")
-    monkeypatch.setattr(mdfb.os, "setxattr", refuse, raising=False)
+    store[str(tmp)] = {}
+    fake.fail_set = True
     assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is False
+
+
+def test_inherited_acl_is_removed_when_old_file_has_none(tmp_path, monkeypatch):
+    target = tmp_path / "config.yml"
+    target.write_text("a: 1\n", encoding="utf-8")
+    tmp = tmp_path / "new.tmp"
+    tmp.write_text("a: 2\n", encoding="utf-8")
+    # The folder's default ACL gave the new file an extra reader.
+    store = {str(target): {}, str(tmp): {"system.posix_acl_access": b"user:someone:r"}}
+    _FakeXattrs(monkeypatch, store)
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is True
+    assert store[str(tmp)] == {}
+
+
+def test_acl_is_set_before_the_final_mode(tmp_path, monkeypatch):
+    target = tmp_path / "config.yml"
+    target.write_text("a: 1\n", encoding="utf-8")
+    os = mdfb.os
+    os.chmod(target, 0o640)
+    tmp = tmp_path / "new.tmp"
+    tmp.write_text("a: 2\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    store = {str(target): {"system.posix_acl_access": b"group::---,mask::r--"}, str(tmp): {}}
+    fake = _FakeXattrs(monkeypatch, store)
+    events = []
+    real_set, real_chmod = fake.set, mdfb.os.chmod
+    monkeypatch.setattr(mdfb.os, "setxattr", lambda p, n, v: (events.append("acl"), real_set(p, n, v)), raising=False)
+    monkeypatch.setattr(mdfb.os, "chmod", lambda p, m: (events.append("chmod"), real_chmod(p, m)))
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is True
+    assert events == ["acl", "chmod"]
+
+
+def test_metadata_lookup_error_refuses_replacement(tmp_path, monkeypatch):
+    import errno
+    target = tmp_path / "config.yml"
+    target.write_text("a: 1\n", encoding="utf-8")
+    tmp = tmp_path / "new.tmp"
+    tmp.write_text("a: 2\n", encoding="utf-8")
+    real_stat = mdfb.os.stat
+
+    def stat(p, *a, **k):
+        if str(p) == str(target):
+            raise OSError(errno.EIO, "I/O error")
+        return real_stat(p, *a, **k)
+    monkeypatch.setattr(mdfb.os, "stat", stat)
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is False
+    # A config.yml that does not exist yet is fine.
+    assert mdfb._copy_config_file_owner_and_mode(str(tmp_path / "missing.yml"), str(tmp)) is True
+
+
+def test_unusable_filebrowser_password_is_refused_by_the_panel(client, config_file):
+    _login(client)
+    for bad in ("short pw", "changeme123456"):
+        cfg = client.get('/api/config').get_json()["config"]
+        cfg["filebrowser"]["password"] = bad
+        res = client.put('/api/config', json={"config": cfg})
+        assert res.status_code == 400
+        assert "Filebrowser" in res.get_json()["error"]
+    assert _read_config(config_file)["filebrowser"]["password"] == "fb-secret-123"
 
 
 def test_acl_lookup_error_is_not_treated_as_no_acl(tmp_path, monkeypatch):
