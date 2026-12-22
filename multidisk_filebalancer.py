@@ -767,19 +767,39 @@ class _ConfigChangedMeanwhile(Exception):
     """config.yml changed while a startup step waited for input."""
 
 
-def _filebrowser_account_unchanged(disk_fb, snapshot):
+def _filebrowser_account_unchanged(disk_fb, snapshot, own_state_dir=""):
     """True if config.yml still has the Filebrowser account this start read.
 
-    The folder may have been filled in by this start itself.
+    An empty username means 'admin'. The folder may still be empty, or be
+    the one this start filled in itself (own_state_dir).
     """
     def norm(v):
         return str(v or "").strip()
+    def user(v):
+        return norm(v) or "admin"
     disk_dir, snap_dir = norm(disk_fb.get("state_dir")), norm(snapshot.get("state_dir"))
+    if snap_dir:
+        dir_ok = disk_dir == snap_dir
+    else:
+        dir_ok = disk_dir in ("", norm(own_state_dir))
     return (
-        norm(disk_fb.get("username")) == norm(snapshot.get("username"))
+        user(disk_fb.get("username")) == user(snapshot.get("username"))
         and norm(disk_fb.get("password")) == norm(snapshot.get("password"))
-        and (disk_dir == snap_dir or not snap_dir)
+        and dir_ok
     )
+
+
+def _filebrowser_superseded(snapshot, own_state_dir):
+    """True if the web panel saved other Filebrowser account details since this start read them."""
+    try:
+        with _config_file_lock:
+            cfg = _load_config_from_disk()
+    except Exception:
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    disk_fb = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
+    return not _filebrowser_account_unchanged(disk_fb, snapshot, own_state_dir)
 
 
 def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
@@ -986,6 +1006,12 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
             timeout=timeout,
         )
 
+    if _filebrowser_superseded(fb_snapshot, state_dir):
+        # Do not touch a database or start a container for details that the
+        # web panel has replaced meanwhile; the next start uses the new ones.
+        print_and_discord("Filebrowser: its account or folder was changed in config.yml while starting. Not started now; restart to use the new settings.", webhook_url)
+        return
+
     if password:
         rc_init, out_init = _docker_run_filebrowser_cli(["config", "init", "-d", db_path_in_container, "-r", "/srv"], timeout=120)
         if rc_init != 0 and not os.path.exists(os.path.join(database_dir, "filebrowser.db")):
@@ -1012,7 +1038,7 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     cfg_fb = cfg.get("filebrowser")
                     if not isinstance(cfg_fb, dict):
                         cfg_fb = {}
-                    if not _filebrowser_account_unchanged(cfg_fb, fb_snapshot):
+                    if not _filebrowser_account_unchanged(cfg_fb, fb_snapshot, state_dir):
                         # The web panel saved other Filebrowser details while
                         # we asked: do not mix them with ours.
                         raise _ConfigChangedMeanwhile()
@@ -3099,8 +3125,9 @@ def _webpanel_hash_usable(stored_hash):
 def _webpanel_plain_pass_to_hash(cfg, hash_cache=None):
     """Replace a plain webpanel.password with webpanel.password_hash.
 
-    Returns (cfg, changed). A plain value that is empty or 'changeme' is
-    dropped without being hashed, so the login stays disabled. With a
+    Returns (cfg, changed). A plain value that the panel would refuse (empty,
+    'changeme' or too short) is dropped without being hashed, so the login
+    stays disabled until a valid password is set. With a
     hash_cache dict, the same plain value always gives the same hash, also
     when config.yml could not be rewritten.
     """
@@ -3111,7 +3138,7 @@ def _webpanel_plain_pass_to_hash(cfg, hash_cache=None):
         return cfg, False
     webpanel = dict(webpanel)
     plain = webpanel.pop('password', None)
-    if _webpanel_pass_problem(plain, check_length=False) is None:
+    if _webpanel_pass_problem(plain) is None:
         plain = str(plain).strip()
         if hash_cache is None:
             webpanel['password_hash'] = _webpanel_hash_pass(plain)
@@ -3550,7 +3577,7 @@ def _create_webpanel_app():
             return {"error": (jsonify({"error": f"Enter the {' and '.join(account_changes)} password again when you change its username or data folder."}), 400)}
         cfg = _merge_config_secrets(cfg, disk_cfg)
         fb_merged = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
-        if _coerce_bool(fb_merged.get("enabled", False), False) and str(fb_merged.get("password") or "").strip():
+        if _coerce_bool(fb_merged.get("enabled", True), True) and str(fb_merged.get("password") or "").strip():
             if _filebrowser_check_password(fb_merged.get("password"))[1]:
                 return {"error": (jsonify({"error": "The stored Filebrowser password is too short or the example password. Enter a new one (at least 12 characters) to enable Filebrowser."}), 400)}
         missing = _services_missing_password(cfg)

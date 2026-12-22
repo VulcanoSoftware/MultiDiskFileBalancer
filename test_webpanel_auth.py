@@ -1031,10 +1031,45 @@ def test_enabling_filebrowser_with_unusable_stored_password_is_refused(client, c
 
 
 def test_filebrowser_startup_does_not_mix_in_panel_changes():
-    snapshot = {"username": "admin", "password": "", "state_dir": ""}
-    assert mdfb._filebrowser_account_unchanged({"username": "admin", "state_dir": "/srv/fb"}, snapshot)
+    snapshot = {"username": "", "password": "", "state_dir": ""}
+    # The folder this start filled in itself, and the default user name.
+    assert mdfb._filebrowser_account_unchanged({"username": "admin", "state_dir": "/srv/fb"}, snapshot, "/srv/fb")
+    # A folder saved from the panel while this start waited is not ours.
+    assert not mdfb._filebrowser_account_unchanged({"username": "admin", "state_dir": "/srv/other"}, snapshot, "/srv/fb")
+    assert not mdfb._filebrowser_account_unchanged({"username": "bob", "state_dir": "/srv/fb"}, snapshot, "/srv/fb")
     # The panel saved another password or folder while startup waited.
     assert not mdfb._filebrowser_account_unchanged(
         {"username": "admin", "password": "panel password 1", "state_dir": "/srv/fb"}, snapshot)
     snapshot_dir = {"username": "admin", "password": "", "state_dir": "/srv/a"}
     assert not mdfb._filebrowser_account_unchanged({"username": "admin", "state_dir": "/srv/b"}, snapshot_dir)
+
+
+# Tenth CodeRabbit review
+
+
+def test_filebrowser_enabled_by_default_is_checked_too(client, config_file):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["filebrowser"]["password"] = "changeme123456"
+    cfg_on_disk["filebrowser"].pop("enabled", None)
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["filebrowser"].pop("enabled", None)
+    assert client.put('/api/config', json={"config": cfg}).status_code == 400
+
+
+def test_short_plain_password_in_config_is_not_used(config_file):
+    _write_config(config_file, username="admin", password="short")
+    client = _create_webpanel_app().test_client()
+    assert _login(client, "admin", "short").status_code == 503
+
+
+def test_filebrowser_start_stops_when_panel_changed_the_account(config_file, monkeypatch):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["filebrowser"].update({"username": "admin", "password": "panel password 12", "state_dir": "/srv/new"})
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    snapshot = {"username": "admin", "password": "", "state_dir": ""}
+    assert mdfb._filebrowser_superseded(snapshot, "/srv/old") is True
+    assert mdfb._filebrowser_superseded(dict(cfg_on_disk["filebrowser"]), "/srv/new") is False
