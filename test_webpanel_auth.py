@@ -988,3 +988,53 @@ def test_retired_session_can_reach_the_login_form(app, config_file):
     assert lost.get('/api/stats').status_code == 200
     # A valid session still skips the form.
     assert me.get('/login').status_code == 302
+
+
+# Ninth CodeRabbit review
+
+
+def test_ordinary_responses_do_not_resend_the_session_cookie(client):
+    _login(client)
+    res = client.get('/api/stats')
+    assert res.status_code == 200
+    assert not _sets_session_cookie(res)
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() != 0,
+                    reason="needs root to give the temporary file another owner")
+def test_temp_file_owner_is_repaired(tmp_path):
+    import os
+    target = tmp_path / "config.yml"
+    target.write_text("a: 1\n", encoding="utf-8")
+    tmp = tmp_path / "new.tmp"
+    tmp.write_text("a: 2\n", encoding="utf-8")
+    os.chown(tmp, 65534, 65534)  # e.g. a folder with a set-group-id bit or another default owner
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is True
+    st, tst = os.stat(target), os.stat(tmp)
+    assert (tst.st_uid, tst.st_gid) == (st.st_uid, st.st_gid)
+
+
+def test_enabling_filebrowser_with_unusable_stored_password_is_refused(client, config_file):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["filebrowser"]["password"] = "changeme123456"
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["filebrowser"]["enabled"] = True
+    res = client.put('/api/config', json={"config": cfg})
+    assert res.status_code == 400
+    assert "Filebrowser" in res.get_json()["error"]
+    # Saving other settings while Filebrowser stays off still works.
+    cfg["filebrowser"]["enabled"] = False
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+
+
+def test_filebrowser_startup_does_not_mix_in_panel_changes():
+    snapshot = {"username": "admin", "password": "", "state_dir": ""}
+    assert mdfb._filebrowser_account_unchanged({"username": "admin", "state_dir": "/srv/fb"}, snapshot)
+    # The panel saved another password or folder while startup waited.
+    assert not mdfb._filebrowser_account_unchanged(
+        {"username": "admin", "password": "panel password 1", "state_dir": "/srv/fb"}, snapshot)
+    snapshot_dir = {"username": "admin", "password": "", "state_dir": "/srv/a"}
+    assert not mdfb._filebrowser_account_unchanged({"username": "admin", "state_dir": "/srv/b"}, snapshot_dir)

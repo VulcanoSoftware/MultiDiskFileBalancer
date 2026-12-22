@@ -763,9 +763,29 @@ def _filebrowser_check_password(candidate):
     return candidate, None
 
 
+class _ConfigChangedMeanwhile(Exception):
+    """config.yml changed while a startup step waited for input."""
+
+
+def _filebrowser_account_unchanged(disk_fb, snapshot):
+    """True if config.yml still has the Filebrowser account this start read.
+
+    The folder may have been filled in by this start itself.
+    """
+    def norm(v):
+        return str(v or "").strip()
+    disk_dir, snap_dir = norm(disk_fb.get("state_dir")), norm(snapshot.get("state_dir"))
+    return (
+        norm(disk_fb.get("username")) == norm(snapshot.get("username"))
+        and norm(disk_fb.get("password")) == norm(snapshot.get("password"))
+        and (disk_dir == snap_dir or not snap_dir)
+    )
+
+
 def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
     if not isinstance(filebrowser_config, dict):
         filebrowser_config = {}
+    fb_snapshot = dict(filebrowser_config)
     enabled = _coerce_bool(filebrowser_config.get("enabled", True), True)
     if not enabled:
         return
@@ -797,8 +817,13 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
             with _config_file_lock:
                 cfg = _load_config_from_disk()
                 if isinstance(cfg, dict):
-                    cfg["filebrowser"] = dict(filebrowser_config)
-                    _save_config_to_disk(cfg)
+                    # Only the port: other Filebrowser fields may have been
+                    # saved from the web panel while we asked.
+                    cfg_fb = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
+                    if cfg_fb.get("port") is None:
+                        cfg_fb["port"] = selected_port
+                        cfg["filebrowser"] = cfg_fb
+                        _save_config_to_disk(cfg)
         except Exception:
             pass
 
@@ -858,11 +883,17 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     cfg_fb = cfg.get("filebrowser")
                     if not isinstance(cfg_fb, dict):
                         cfg_fb = {}
+                    if str(cfg_fb.get("state_dir") or "").strip():
+                        # Saved from the web panel while we waited: keep that
+                        # folder together with its own account and password.
+                        raise _ConfigChangedMeanwhile()
                     cfg_fb["state_dir"] = state_dir
                     if "port" in filebrowser_config:
                         cfg_fb["port"] = filebrowser_config.get("port")
                     cfg["filebrowser"] = cfg_fb
                     _save_config_to_disk(cfg)
+        except _ConfigChangedMeanwhile:
+            print_and_discord("Filebrowser: config.yml was changed meanwhile (web panel); not overwriting the Filebrowser settings there.", webhook_url)
         except Exception:
             pass
 
@@ -981,12 +1012,18 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     cfg_fb = cfg.get("filebrowser")
                     if not isinstance(cfg_fb, dict):
                         cfg_fb = {}
+                    if not _filebrowser_account_unchanged(cfg_fb, fb_snapshot):
+                        # The web panel saved other Filebrowser details while
+                        # we asked: do not mix them with ours.
+                        raise _ConfigChangedMeanwhile()
                     cfg_fb["username"] = username
                     cfg_fb["password"] = password
                     cfg_fb["credentials_initialized"] = True
                     cfg_fb["state_dir"] = state_dir
                     cfg["filebrowser"] = cfg_fb
                     _save_config_to_disk(cfg)
+        except _ConfigChangedMeanwhile:
+            print_and_discord("Filebrowser: config.yml was changed meanwhile (web panel); not overwriting the Filebrowser settings there.", webhook_url)
         except Exception:
             pass
         rc_verify, out_verify = _docker_run_filebrowser_cli(["users", "find", username, "-d", db_path_in_container], timeout=60)
@@ -2599,7 +2636,8 @@ def _copy_config_file_owner_and_mode(target, tmp_path):
     if want is None or have is None:
         return False
     try:
-        if hasattr(os, "chown") and (st.st_uid, st.st_gid) != (os.getuid(), os.getgid()):
+        tmp_st = os.stat(tmp_path)
+        if hasattr(os, "chown") and (tmp_st.st_uid, tmp_st.st_gid) != (st.st_uid, st.st_gid):
             os.chown(tmp_path, st.st_uid, st.st_gid)
         for name in sorted(set(want) | set(have)):
             if name not in want:
@@ -3301,6 +3339,8 @@ def _create_webpanel_app():
     app = Flask(__name__)
     app.secret_key = os.urandom(32)
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
+    # Do not resend the session cookie with every response (see check_auth).
+    app.config['SESSION_REFRESH_EACH_REQUEST'] = False
 
     login_failures = {}
     login_sweep = {"last": 0.0}
@@ -3509,6 +3549,10 @@ def _create_webpanel_app():
         if account_changes:
             return {"error": (jsonify({"error": f"Enter the {' and '.join(account_changes)} password again when you change its username or data folder."}), 400)}
         cfg = _merge_config_secrets(cfg, disk_cfg)
+        fb_merged = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
+        if _coerce_bool(fb_merged.get("enabled", False), False) and str(fb_merged.get("password") or "").strip():
+            if _filebrowser_check_password(fb_merged.get("password"))[1]:
+                return {"error": (jsonify({"error": "The stored Filebrowser password is too short or the example password. Enter a new one (at least 12 characters) to enable Filebrowser."}), 400)}
         missing = _services_missing_password(cfg)
         if missing:
             return {"error": (jsonify({"error": f"Set a password before enabling {' and '.join(missing)}."}), 400)}
@@ -3566,7 +3610,9 @@ def _create_webpanel_app():
                 return jsonify({"error": "Session expired"}), 401
             return redirect('/login')
 
-        session['last_activity'] = now
+        # The cookie is not rewritten here: ordinary responses carry no
+        # Set-Cookie, so a late one cannot replace a newer session cookie.
+        # The 30-minute absolute limit (login_time) also bounds inactivity.
 
     @app.get("/")
     def webpanel_root():
