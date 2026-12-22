@@ -21,7 +21,8 @@ import subprocess
 import logging
 import platform
 from asyncssh.sftp import SFTPName, SFTPAttrs, FXF_READ, FXF_WRITE, FXF_APPEND, FXF_CREAT, FXF_TRUNC
-from flask import Flask, jsonify, request, send_from_directory, session, redirect
+from flask import Flask, jsonify, request, send_from_directory, session, redirect, g
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.security import generate_password_hash, check_password_hash
 
 logger = logging.getLogger("multidisk_filebalancer.vfs")
@@ -2502,6 +2503,10 @@ def _save_config_to_disk(cfg):
     # realpath: if config.yml is a symlink, replace the file it points to.
     target = os.path.realpath(config_path)
     target_dir = os.path.dirname(target) or "."
+    # Swapping in a new file only needs a writable folder. Keep a read-only
+    # config.yml read-only: refuse just as a direct write would.
+    if os.path.exists(target) and not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, "config.yml is read-only", target)
     # mkstemp creates the file with mode 0600 and an unpredictable name,
     # before any secret is written to it.
     fd, tmp_path = tempfile.mkstemp(prefix=".config.yml.", suffix=".tmp", dir=target_dir)
@@ -3275,6 +3280,30 @@ def _create_webpanel_app():
             active_sessions[new_sid] = expires_at
             rotated_sessions[old_sid] = (new_sid, expires_at)
             return new_sid
+
+    class _RotationAwareSessionInterface(SecureCookieSessionInterface):
+        """Keep a late old-cookie response from overwriting a replacement cookie.
+
+        After a password change rotates a session, a request that was sent with
+        the old cookie may finish later. Its response would otherwise delete the
+        browser's cookie or put the old one back, logging the browser out.
+        """
+
+        def save_session(self, app_, sess, response):
+            incoming_sid = g.get('incoming_sid')
+            if incoming_sid:
+                with login_lock:
+                    rotated = incoming_sid in rotated_sessions
+                outgoing_sid = sess.get('sid')
+                if rotated and (not outgoing_sid or outgoing_sid == incoming_sid):
+                    return
+            super().save_session(app_, sess, response)
+
+    app.session_interface = _RotationAwareSessionInterface()
+
+    @app.before_request
+    def remember_incoming_sid():
+        g.incoming_sid = session.get('sid')
 
     def _session_still_authorized(now):
         """Recheck this request's session right before it changes anything.

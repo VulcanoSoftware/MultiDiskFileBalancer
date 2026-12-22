@@ -655,3 +655,97 @@ def test_published_filebrowser_example_password_is_refused():
     generator = os.path.join(os.path.dirname(mdfb.__file__), "config_generator_website", "script.js")
     with open(generator, encoding="utf-8") as f:
         assert "changeme123456" not in f.read()
+
+
+# Fifth CodeRabbit review
+
+
+def _change_password(client, password="a brand new password"):
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["webpanel"]["password"] = password
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+
+
+def _sets_session_cookie(response):
+    return any(h.startswith("session=") for h in response.headers.getlist("Set-Cookie"))
+
+
+def test_stale_request_after_rotation_leaves_cookie_alone(app, config_file):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    _change_password(me)
+    # A poll sent with the old cookie is answered after the save.
+    stale = app.test_client()
+    with stale.session_transaction() as sess:
+        sess.update(old_cookie)
+    res = stale.get('/api/stats')
+    assert res.status_code == 401
+    # Its response must not delete the browser's (replacement) cookie.
+    assert not _sets_session_cookie(res)
+    assert me.get('/api/stats').status_code == 200
+
+
+def test_request_admitted_before_rotation_does_not_restore_old_cookie(app, config_file, monkeypatch):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    real_mask = mdfb._mask_config_secrets
+    calls = []
+
+    def mask_after_password_change(cfg):
+        # The old-cookie request has passed the login check; now the save lands.
+        if not calls:
+            calls.append(1)
+            _change_password(me)
+        return real_mask(cfg)
+
+    stale = app.test_client()
+    with stale.session_transaction() as sess:
+        sess.update(old_cookie)
+    monkeypatch.setattr(mdfb, "_mask_config_secrets", mask_after_password_change)
+    res = stale.get('/api/config')
+    monkeypatch.setattr(mdfb, "_mask_config_secrets", real_mask)
+    assert res.status_code == 200
+    assert calls
+    # Its response must not put the old cookie back over the replacement.
+    assert not _sets_session_cookie(res)
+    assert me.get('/api/stats').status_code == 200
+
+
+def test_login_and_logout_with_rotated_cookie_still_set_cookie(app, config_file):
+    me = app.test_client()
+    _login(me)
+    with me.session_transaction() as sess:
+        old_cookie = dict(sess)
+    _change_password(me)
+    tab = app.test_client()
+    with tab.session_transaction() as sess:
+        sess.update(old_cookie)
+    res = tab.post('/login', json={"username": USERNAME, "password": "a brand new password"})
+    assert res.status_code == 200 and _sets_session_cookie(res)
+    assert tab.get('/api/stats').status_code == 200
+
+    other = app.test_client()
+    with other.session_transaction() as sess:
+        sess.update(old_cookie)
+    res = other.post('/logout', json={})
+    assert res.status_code == 200 and _sets_session_cookie(res)
+
+
+def test_read_only_config_file_is_not_replaced(tmp_path, monkeypatch):
+    path = tmp_path / "config.yml"
+    path.write_text("webpanel:\n  enabled: true\n", encoding="utf-8")
+    monkeypatch.setattr(mdfb, "config_path", str(path))
+    real_access = mdfb.os.access
+    # Tests may run as root, which can write any file: pretend it is read-only.
+    monkeypatch.setattr(
+        mdfb.os, "access",
+        lambda p, mode, *a, **k: False if (p == str(path) and mode == mdfb.os.W_OK) else real_access(p, mode, *a, **k),
+    )
+    with pytest.raises(PermissionError):
+        mdfb._save_config_to_disk({"webpanel": {"enabled": False}})
+    assert path.read_text(encoding="utf-8") == "webpanel:\n  enabled: true\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["config.yml"]
