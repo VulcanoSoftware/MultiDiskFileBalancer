@@ -3699,6 +3699,10 @@ def _create_webpanel_app():
     @app.route("/login", methods=["GET", "POST"])
     def login_page():
         if request.method == "POST":
+            # A login started by another website (browsers mark it as
+            # cross-site) is refused before it can count as a failed attempt.
+            if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+                return jsonify({"error": "Log in from the panel's own login page."}), 403
             data = request.get_json(silent=True)
             if data is None:
                 data = request.form

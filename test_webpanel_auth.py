@@ -1268,3 +1268,17 @@ def test_session_cookie_is_same_site_lax(client):
     res = _login(client)
     cookie = res.headers.get("Set-Cookie", "")
     assert "SameSite=Lax" in cookie
+
+
+# Fourteenth CodeRabbit review
+
+
+def test_cross_site_login_is_refused_without_counting(client):
+    for _ in range(mdfb.WEBPANEL_LOGIN_MAX_FAILURES + 2):
+        res = client.post('/login', json={"username": USERNAME, "password": "wrong"},
+                          headers={"Sec-Fetch-Site": "cross-site"})
+        assert res.status_code == 403
+    # Not locked out: the panel's own login still works.
+    res = client.post('/login', json={"username": USERNAME, "password": PASSWORD},
+                      headers={"Sec-Fetch-Site": "same-origin"})
+    assert res.status_code == 200
