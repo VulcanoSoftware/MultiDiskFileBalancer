@@ -799,3 +799,87 @@ def test_orphaned_temp_config_files_are_removed(tmp_path, monkeypatch):
     assert not old.exists()
     assert fresh.exists() and other.exists()
     assert _read_config(path) == {"settings": {"a": 1}}
+
+
+# Seventh CodeRabbit review
+
+
+def test_filebrowser_account_change_without_password_is_refused(client, config_file):
+    _login(client)
+    for field, value in (("username", "someone-else"), ("state_dir", "/srv/other-filebrowser")):
+        cfg = client.get('/api/config').get_json()["config"]
+        cfg["filebrowser"][field] = value
+        res = client.put('/api/config', json={"config": cfg})
+        assert res.status_code == 400
+        assert "Filebrowser" in res.get_json()["error"]
+        saved = _read_config(config_file)["filebrowser"]
+        assert saved["password"] == "fb-secret-123" and saved.get(field) != value
+    # With a new password the change is fine.
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["filebrowser"]["username"] = "someone-else"
+    cfg["filebrowser"]["password"] = "a new filebrowser pw"
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+    saved = _read_config(config_file)["filebrowser"]
+    assert saved["username"] == "someone-else" and saved["password"] == "a new filebrowser pw"
+
+
+def test_kept_password_keeps_its_setup_state(client, config_file):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["filebrowser"]["credentials_initialized"] = True
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    # A form loaded before Filebrowser finished its setup.
+    cfg["filebrowser"]["credentials_initialized"] = False
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+    saved = _read_config(config_file)["filebrowser"]
+    assert saved["password"] == "fb-secret-123"
+    assert saved["credentials_initialized"] is True
+
+
+def test_service_with_password_always_names_its_user(client, config_file):
+    cfg_on_disk = _read_config(config_file)
+    cfg_on_disk["webdav_server"].pop("username")
+    with open(config_file, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg_on_disk, f)
+    _login(client)
+    cfg = client.get('/api/config').get_json()["config"]
+    cfg["webdav_server"]["enabled"] = True
+    cfg["webdav_server"]["username"] = ""
+    assert client.put('/api/config', json={"config": cfg}).status_code == 200
+    saved = _read_config(config_file)["webdav_server"]
+    # WebDAV only asks for a login when both are set.
+    assert saved["username"] == "admin" and saved["password"] == "dav-secret-123"
+
+
+def test_save_writes_in_place_when_access_rules_cannot_be_copied(tmp_path, monkeypatch):
+    import os
+    path = tmp_path / "config.yml"
+    path.write_text("settings: {}\n", encoding="utf-8")
+    inode = os.stat(path).st_ino
+    monkeypatch.setattr(mdfb, "config_path", str(path))
+    monkeypatch.setattr(mdfb, "_copy_config_file_owner_and_mode", lambda target, tmp: False)
+    mdfb._save_config_to_disk({"settings": {"a": 1}})
+    assert os.stat(path).st_ino == inode
+    assert _read_config(path) == {"settings": {"a": 1}}
+    assert [p.name for p in tmp_path.iterdir()] == ["config.yml"]
+
+
+def test_acl_is_copied_to_the_new_file(tmp_path, monkeypatch):
+    import os
+    target = tmp_path / "config.yml"
+    target.write_text("a: 1\n", encoding="utf-8")
+    tmp = tmp_path / "new.tmp"
+    tmp.write_text("a: 2\n", encoding="utf-8")
+    copied = {}
+    monkeypatch.setattr(mdfb.os, "listxattr", lambda p: ["user.other", "system.posix_acl_access"], raising=False)
+    monkeypatch.setattr(mdfb.os, "getxattr", lambda p, n: b"acl-bytes", raising=False)
+    monkeypatch.setattr(mdfb.os, "setxattr", lambda p, n, v: copied.__setitem__(n, (p, v)), raising=False)
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is True
+    assert copied == {"system.posix_acl_access": (str(tmp), b"acl-bytes")}
+
+    def refuse(p, n, v):
+        raise OSError("no ACL support")
+    monkeypatch.setattr(mdfb.os, "setxattr", refuse, raising=False)
+    assert mdfb._copy_config_file_owner_and_mode(str(target), str(tmp)) is False

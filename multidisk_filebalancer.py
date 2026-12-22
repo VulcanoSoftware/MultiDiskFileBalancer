@@ -2513,11 +2513,14 @@ def _save_config_to_disk(cfg):
     fd, tmp_path = tempfile.mkstemp(prefix=".config.yml.", suffix=".tmp", dir=target_dir)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
-            f.flush()
-            os.fsync(f.fileno())
-        _copy_config_file_owner_and_mode(target, tmp_path)
-        os.replace(tmp_path, target)
+            _write_config_stream(cfg, f)
+        if _copy_config_file_owner_and_mode(target, tmp_path):
+            os.replace(tmp_path, target)
+        else:
+            # The new file cannot get the same owner, mode or ACL. Write the
+            # existing file in place instead, so its access rules stay as they are.
+            with open(target, 'w', encoding='utf-8') as f:
+                _write_config_stream(cfg, f)
     finally:
         if os.path.exists(tmp_path):
             try:
@@ -2552,22 +2555,41 @@ def _remove_orphan_config_temp_files(target_dir):
             pass
 
 
+def _write_config_stream(cfg, f):
+    yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+    f.flush()
+    os.fsync(f.fileno())
+
+
+_POSIX_ACL_XATTRS = ("system.posix_acl_access",)
+
+
 def _copy_config_file_owner_and_mode(target, tmp_path):
-    """Give the new file the owner, group and mode of the file it replaces."""
+    """Give the new file the owner, group, mode and ACL of the file it replaces.
+
+    Returns False if that is not possible; the caller then keeps the old file.
+    """
     try:
         st = os.stat(target)
     except OSError:
-        return  # new config file: keep mode 0600
-    if hasattr(os, "chown"):
-        try:
-            if (st.st_uid, st.st_gid) != (os.getuid(), os.getgid()):
-                os.chown(tmp_path, st.st_uid, st.st_gid)
-        except OSError:
-            pass
+        return True  # new config file: keep mode 0600
     try:
+        if hasattr(os, "chown") and (st.st_uid, st.st_gid) != (os.getuid(), os.getgid()):
+            os.chown(tmp_path, st.st_uid, st.st_gid)
         os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
     except OSError:
-        pass
+        return False
+    if hasattr(os, "listxattr"):
+        try:
+            names = [n for n in os.listxattr(target) if n in _POSIX_ACL_XATTRS]
+        except OSError:
+            names = []  # file system without extended attributes: no ACL to keep
+        try:
+            for name in names:
+                os.setxattr(tmp_path, name, os.getxattr(target, name))
+        except OSError:
+            return False
+    return True
 
 
 def _coerce_int(value, default=None, min_value=None, max_value=None):
@@ -3085,12 +3107,49 @@ def _mask_config_secrets(cfg):
     return out, secrets_set
 
 
+_SECRET_SECTION_LABELS = {'filebrowser': 'Filebrowser', 'webdav_server': 'WebDAV', 'sftp_server': 'SFTP'}
+
+
+def _secret_account_key(section, sec):
+    """What a stored password belongs to: the username, and for Filebrowser its data folder."""
+    sec = sec if isinstance(sec, dict) else {}
+    default_user = _SECRET_SECTION_DEFAULT_USERS.get(section, "")
+    key = [str(sec.get('username') or "").strip() or default_user]
+    if section == 'filebrowser':
+        key.append(str(sec.get('state_dir') or "").strip())
+    return tuple(key)
+
+
+def _secret_account_changes(incoming, on_disk):
+    """Labels of services whose account changes while the browser sent no new password.
+
+    The stored password must not move to another account, and dropping it
+    would leave the new account without one, so such a save is refused.
+    """
+    if not isinstance(incoming, dict):
+        return []
+    on_disk = on_disk if isinstance(on_disk, dict) else {}
+    changed = []
+    for section in _SECRET_PASSWORD_SECTIONS:
+        sec = incoming.get(section)
+        disk_sec = on_disk.get(section)
+        if not isinstance(sec, dict) or not isinstance(disk_sec, dict):
+            continue
+        if str(sec.get('password') or "").strip() or not str(disk_sec.get('password') or ""):
+            continue
+        if _secret_account_key(section, sec) != _secret_account_key(section, disk_sec):
+            changed.append(_SECRET_SECTION_LABELS.get(section, section))
+    return changed
+
+
 def _merge_config_secrets(incoming, on_disk):
     """An empty password from the browser means 'keep the current one'.
 
     Only for the same account: a stored password is never paired with a
-    different username (for example from a form loaded before the username
-    on disk changed).
+    different username or Filebrowser data folder (for example from a form
+    loaded before those changed on disk). A kept password keeps its setup
+    state too, and a section with a password always names its user, so the
+    service never falls back to anonymous access.
     """
     if not isinstance(incoming, dict):
         return incoming
@@ -3104,15 +3163,14 @@ def _merge_config_secrets(incoming, on_disk):
         if str(sec.get('password') or "").strip() == "":
             disk_sec = on_disk.get(section) if isinstance(on_disk.get(section), dict) else {}
             disk_pw = str(disk_sec.get('password') or "")
-            default_user = _SECRET_SECTION_DEFAULT_USERS.get(section, "")
-            same_user = (
-                (str(sec.get('username') or "").strip() or default_user)
-                == (str(disk_sec.get('username') or "").strip() or default_user)
-            )
-            if disk_pw and same_user:
+            if disk_pw and _secret_account_key(section, sec) == _secret_account_key(section, disk_sec):
                 sec['password'] = disk_pw
+                if 'credentials_initialized' in disk_sec:
+                    sec['credentials_initialized'] = disk_sec['credentials_initialized']
             else:
                 sec.pop('password', None)
+        if str(sec.get('password') or "").strip() and not str(sec.get('username') or "").strip():
+            sec['username'] = _SECRET_SECTION_DEFAULT_USERS.get(section, "admin")
         out[section] = sec
     return out
 
@@ -3419,6 +3477,9 @@ def _create_webpanel_app():
             incoming_wp["password_hash"] = old_hash
         cfg = dict(cfg)
         cfg["webpanel"] = incoming_wp
+        account_changes = _secret_account_changes(cfg, disk_cfg)
+        if account_changes:
+            return {"error": (jsonify({"error": f"Enter the {' and '.join(account_changes)} password again when you change its username or data folder."}), 400)}
         cfg = _merge_config_secrets(cfg, disk_cfg)
         missing = _services_missing_password(cfg)
         if missing:
