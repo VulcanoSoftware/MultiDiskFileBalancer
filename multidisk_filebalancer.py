@@ -3473,7 +3473,10 @@ def _create_webpanel_app():
         """End a session. follow_rotation (logout only) also ends its replacements.
 
         A late request with an old cookie must not end the replacement, so
-        expiry checks leave follow_rotation off.
+        expiry checks leave follow_rotation off. Returns False when a logout
+        came with a cookie replaced too long ago: the replacement stays logged
+        in, and its rotation marker stays so the response leaves the browser's
+        current cookie alone.
         """
         with login_lock:
             seen = set()
@@ -3482,8 +3485,15 @@ def _create_webpanel_app():
                 active_sessions.pop(sid, None)
                 if not follow_rotation:
                     break
-                new_sid, _exp, rotated_at = rotated_sessions.pop(sid, None) or (None, 0, 0)
-                sid = new_sid if time.time() - rotated_at <= rotation_logout_window else None
+                rotation = rotated_sessions.get(sid)
+                if rotation is None:
+                    break
+                new_sid, _exp, rotated_at = rotation
+                if time.monotonic() - rotated_at > rotation_logout_window:
+                    return False
+                rotated_sessions.pop(sid, None)
+                sid = new_sid
+        return True
 
     def _rotate_server_session(old_sid, now, expires_at):
         """Swap old_sid for a new id in one step. None if old_sid was already logged out."""
@@ -3494,7 +3504,7 @@ def _create_webpanel_app():
             active_sessions.pop(old_sid, None)
             new_sid = secrets.token_urlsafe(32)
             active_sessions[new_sid] = expires_at
-            rotated_sessions[old_sid] = (new_sid, expires_at, now)
+            rotated_sessions[old_sid] = (new_sid, expires_at, time.monotonic())
             return new_sid
 
     class _RotationAwareSessionInterface(SecureCookieSessionInterface):
@@ -3785,7 +3795,11 @@ def _create_webpanel_app():
         # Same lock as config saves: a logout cannot land between a save's
         # session check and its session rotation.
         with config_lock:
-            _end_server_session(session.get('sid'), follow_rotation=True)
+            ended = _end_server_session(session.get('sid'), follow_rotation=True)
+        if not ended:
+            # Sent with a cookie from before a password change, too long ago to
+            # follow: say so instead of reporting a logout that did not happen.
+            return jsonify({"error": "This page has an outdated session. Reload the panel and log out again."}), 409
         session.clear()
         return jsonify({"success": True})
 

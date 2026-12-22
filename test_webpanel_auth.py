@@ -1284,10 +1284,11 @@ def test_cross_site_login_is_refused_without_counting(client):
     assert res.status_code == 200
 
 
-# Fifteenth CodeRabbit review
+# Logout with a cookie from before a password change follows the
+# replacement only within 60 seconds of the change.
 
 
-def test_old_cookie_cannot_end_replacement_long_after_rotation(app, config_file, monkeypatch):
+def _rotate_and_copy_old_cookie(app):
     me = app.test_client()
     _login(me)
     with me.session_transaction() as sess:
@@ -1295,10 +1296,32 @@ def test_old_cookie_cannot_end_replacement_long_after_rotation(app, config_file,
     cfg = me.get('/api/config').get_json()["config"]
     cfg["webpanel"]["password"] = "a brand new password"
     assert me.put('/api/config', json={"config": cfg}).status_code == 200
-    later = time.time() + 120
-    monkeypatch.setattr(mdfb.time, "time", lambda: later)
     stale = app.test_client()
     with stale.session_transaction() as sess:
         sess.update(old_cookie)
-    stale.post('/logout', json={})
+    return me, stale
+
+
+def _seconds_later(monkeypatch, seconds):
+    real = time.monotonic
+    monkeypatch.setattr(mdfb.time, "monotonic", lambda: real() + seconds)
+
+
+def test_old_cookie_logout_within_window_ends_replacement(app, config_file, monkeypatch):
+    me, stale = _rotate_and_copy_old_cookie(app)
+    _seconds_later(monkeypatch, 59)
+    assert stale.post('/logout', json={}).status_code == 200
+    assert me.get('/api/stats').status_code == 401
+
+
+def test_old_cookie_logout_after_window_is_refused_and_keeps_cookie(app, config_file, monkeypatch):
+    me, stale = _rotate_and_copy_old_cookie(app)
+    _seconds_later(monkeypatch, 61)
+    res = stale.post('/logout', json={})
+    assert res.status_code == 409
+    # The response must not delete or replace the browser's current cookie.
+    assert "Set-Cookie" not in res.headers
+    assert me.get('/api/stats').status_code == 200
+    # Asked again, the marker is still there.
+    assert stale.post('/logout', json={}).status_code == 409
     assert me.get('/api/stats').status_code == 200

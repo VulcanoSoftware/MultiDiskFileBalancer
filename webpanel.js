@@ -1043,9 +1043,12 @@ async function boot() {
           headers: { "Content-Type": "application/json" },
           body: "{}",
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.error || `HTTP ${res.status}. Please try again.`);
+        }
       } catch (e) {
-        alert(`Log out failed: ${String(e.message || e)}. Please try again.`);
+        alert(`Log out failed: ${String(e.message || e)}`);
         return;
       }
       window.location.href = "/login";
