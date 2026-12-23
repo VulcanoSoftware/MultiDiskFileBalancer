@@ -1038,11 +1038,22 @@ async function boot() {
     logoutBtn.addEventListener("click", async () => {
       try {
         // JSON request: /logout answers with JSON instead of redirecting.
-        const res = await fetch("/logout", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
+        // Give up after 10 s if the server does not answer at all.
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 10000);
+        let res;
+        try {
+          res = await fetch("/logout", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+            signal: ctrl.signal,
+          });
+        } catch (err) {
+          throw new Error(err.name === "AbortError" ? "the server did not answer. Please try again." : String(err.message || err));
+        } finally {
+          clearTimeout(timer);
+        }
         if (!res.ok) {
           // Do not wait forever for the error text: fall back to the status.
           const body = await Promise.race([

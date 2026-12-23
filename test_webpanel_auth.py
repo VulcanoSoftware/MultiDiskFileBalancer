@@ -1353,9 +1353,29 @@ def test_logout_with_cookie_from_before_relogin_ends_new_login(app):
     _login(browser)
     with browser.session_transaction() as sess:
         old_cookie = dict(sess)
-    _login(browser)  # logged in again in the same browser
+    assert _login(browser).status_code == 200  # logged in again in the same browser
+    assert browser.get('/api/stats').status_code == 200
     late_logout = app.test_client()
     with late_logout.session_transaction() as sess:
         sess.update(old_cookie)
     assert late_logout.post('/logout', json={}).status_code == 200
     assert browser.get('/api/stats').status_code == 401
+
+
+def test_rotation_sweeps_expired_markers(app, monkeypatch):
+    clock = [time.time()]
+    monkeypatch.setattr(mdfb.time, "time", lambda: clock[0])
+    browser = app.test_client()
+    _login(browser)
+    with browser.session_transaction() as sess:
+        first_sid = sess["sid"]
+    clock[0] += 10
+    _login(browser)  # logged in again: a marker for the first session id
+    rotated = _find_closure_dict(app.view_functions['login_page'], first_sid)
+    assert rotated is not None
+    clock[0] += 1000
+    other = app.test_client()
+    _login(other)
+    clock[0] += 1000  # the marker has expired, the other session has not
+    assert _login(other).status_code == 200  # rotates, and sweeps
+    assert first_sid not in rotated

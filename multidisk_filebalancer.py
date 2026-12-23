@@ -3498,6 +3498,8 @@ def _create_webpanel_app():
     def _rotate_server_session(old_sid, now, expires_at):
         """Swap old_sid for a new id in one step. None if old_sid was already logged out."""
         with login_lock:
+            for k in [k for k, (_new, exp, _at) in rotated_sessions.items() if exp <= now]:
+                rotated_sessions.pop(k, None)
             if not old_sid or active_sessions.get(old_sid, 0) <= now:
                 active_sessions.pop(old_sid, None)
                 return None
@@ -3767,16 +3769,18 @@ def _create_webpanel_app():
                             return jsonify({"error": msg}), 409
                         return msg, 409
                     old_sid = session.get('sid')
+                    # The 30 minutes start now, not before the password check.
+                    issued_at = time.time()
                     # Logging in again in the same browser replaces its session
                     # like a password change does, so a logout still on its way
                     # with the old cookie also ends the new one.
-                    new_sid = _rotate_server_session(old_sid, now, now + session_lifetime)
+                    new_sid = _rotate_server_session(old_sid, issued_at, issued_at + session_lifetime)
                     session.clear()
                     session['authenticated'] = True
                     session['user'] = expected_user
-                    session['login_time'] = now
-                    session['sid'] = new_sid or _start_server_session(now)
-                    session['last_activity'] = now
+                    session['login_time'] = issued_at
+                    session['sid'] = new_sid or _start_server_session(issued_at)
+                    session['last_activity'] = issued_at
                     session['cred_token'] = expected_token
                     session.permanent = True
                 if request.is_json:
