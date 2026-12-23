@@ -811,7 +811,7 @@ function fillConfigForm(cfg, meta) {
   const sftp = cfg.sftp_server && typeof cfg.sftp_server === "object" ? cfg.sftp_server : {};
   setIfPresent("cfg-sftp_server-enabled", Boolean(sftp.enabled ?? false));
   setIfPresent("cfg-sftp_server-port", sftp.port ?? 8081);
-  setIfPresent("cfg-sftp_server-username", sftp.username ?? "admin");
+  setIfPresent("cfg-sftp_server-username", sftp.username ?? "raiduser");
   
 
   const nfs = cfg.nfs_server && typeof cfg.nfs_server === "object" ? cfg.nfs_server : {};
@@ -904,7 +904,7 @@ function collectConfigFromForm() {
   base.sftp_server = base.sftp_server && typeof base.sftp_server === "object" ? base.sftp_server : {};
   base.sftp_server.enabled = readBoolSelect("cfg-sftp_server-enabled", false);
   base.sftp_server.port = readNumber("cfg-sftp_server-port", 8081);
-  base.sftp_server.username = readText("cfg-sftp_server-username", base.sftp_server.username || "admin");
+  base.sftp_server.username = readText("cfg-sftp_server-username", base.sftp_server.username || "raiduser");
   base.sftp_server.password = readText("cfg-sftp_server-password", "");
 
   base.nfs_server = base.nfs_server && typeof base.nfs_server === "object" ? base.nfs_server : {};
