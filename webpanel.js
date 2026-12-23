@@ -517,8 +517,8 @@ async function fetchJson(url, opts) {
       }
       if (ct.includes("application/json")) {
         const j = await res.json().catch(() => null);
-        // A save that was stored but whose session ended: say so before leaving.
-        if (j && j.saved) alert(j.error);
+        // A save (stored or not) whose session ended: say so before leaving.
+        if (j && j.error && (j.saved || isSave)) alert(j.error);
       }
       window.location.href = "/login";
       throw new Error("Unauthorized");
@@ -1044,7 +1044,11 @@ async function boot() {
           body: "{}",
         });
         if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
+          // Do not wait forever for the error text: fall back to the status.
+          const body = await Promise.race([
+            res.json().catch(() => ({})),
+            new Promise((resolve) => setTimeout(() => resolve({}), 3000)),
+          ]);
           throw new Error(body.error || `HTTP ${res.status}. Please try again.`);
         }
       } catch (e) {

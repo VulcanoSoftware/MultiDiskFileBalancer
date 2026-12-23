@@ -3756,15 +3756,29 @@ def _create_webpanel_app():
             pass_ok = check_password_hash(expected_hash, password)
             if user_ok and pass_ok:
                 _clear_failures(client)
-                _end_server_session(session.get('sid'))
-                session.clear()
-                session['authenticated'] = True
-                session['user'] = expected_user
-                session['login_time'] = now
-                session['sid'] = _start_server_session(now)
-                session['last_activity'] = now
-                session['cred_token'] = expected_token
-                session.permanent = True
+                # The hash check ran without the lock (it is slow). Issue the
+                # session under the lock, and only if the login settings were
+                # not changed in the meantime: otherwise the new session would
+                # carry an outdated token and fail on its next request.
+                with config_lock:
+                    if _current_credentials() != (expected_user, expected_hash, expected_token):
+                        msg = "The login settings were just changed. Please log in again."
+                        if request.is_json:
+                            return jsonify({"error": msg}), 409
+                        return msg, 409
+                    old_sid = session.get('sid')
+                    # Logging in again in the same browser replaces its session
+                    # like a password change does, so a logout still on its way
+                    # with the old cookie also ends the new one.
+                    new_sid = _rotate_server_session(old_sid, now, now + session_lifetime)
+                    session.clear()
+                    session['authenticated'] = True
+                    session['user'] = expected_user
+                    session['login_time'] = now
+                    session['sid'] = new_sid or _start_server_session(now)
+                    session['last_activity'] = now
+                    session['cred_token'] = expected_token
+                    session.permanent = True
                 if request.is_json:
                     return jsonify({"success": True, "redirect": "/panel"})
                 return redirect("/panel")

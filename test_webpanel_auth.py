@@ -1325,3 +1325,37 @@ def test_old_cookie_logout_after_window_is_refused_and_keeps_cookie(app, config_
     # Asked again, the marker is still there.
     assert stale.post('/logout', json={}).status_code == 409
     assert me.get('/api/stats').status_code == 200
+
+
+# A login whose password check overlaps a change of the login settings, and
+# logging in again in the same browser.
+
+
+def test_login_refused_when_settings_change_during_password_check(app, client, config_file, monkeypatch):
+    real_check = mdfb.check_password_hash
+
+    def check_then_change(stored, password):
+        ok = real_check(stored, password)
+        cfg = _read_config(config_file)
+        cfg["webpanel"]["username"] = "someone-else"
+        with open(config_file, "w") as f:
+            yaml.safe_dump(cfg, f)
+        return ok
+
+    monkeypatch.setattr(mdfb, "check_password_hash", check_then_change)
+    res = client.post('/login', json={"username": USERNAME, "password": PASSWORD})
+    assert res.status_code == 409
+    assert client.get('/api/stats').status_code == 401
+
+
+def test_logout_with_cookie_from_before_relogin_ends_new_login(app):
+    browser = app.test_client()
+    _login(browser)
+    with browser.session_transaction() as sess:
+        old_cookie = dict(sess)
+    _login(browser)  # logged in again in the same browser
+    late_logout = app.test_client()
+    with late_logout.session_transaction() as sess:
+        sess.update(old_cookie)
+    assert late_logout.post('/logout', json={}).status_code == 200
+    assert browser.get('/api/stats').status_code == 401
