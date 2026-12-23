@@ -497,10 +497,32 @@ function updateDashboard(stats) {
   renderInsights(stats.insights);
 }
 
+// Number of config saves in flight. A save that changes the password gives
+// this browser a new session; a background request still carrying the old
+// cookie may get a 401 meanwhile, which must not send the user to /login.
+let pendingConfigSaves = 0;
+// Goes up when a save starts and when it ends. A request whose generation
+// differs when its 401 arrives overlapped a save, so that 401 may be stale.
+let configSaveGeneration = 0;
+
 async function fetchJson(url, opts) {
+  const generation = configSaveGeneration;
   const res = await fetch(url, opts);
   const ct = res.headers.get("content-type") || "";
   if (!res.ok) {
+    if (res.status === 401) {
+      const isSave = Boolean(opts && opts.method === "PUT");
+      if (!isSave && (pendingConfigSaves > 0 || generation !== configSaveGeneration)) {
+        throw new Error("Unauthorized (config save in progress)");
+      }
+      if (ct.includes("application/json")) {
+        const j = await res.json().catch(() => null);
+        // A save (stored or not) whose session ended: say so before leaving.
+        if (j && j.error && (j.saved || isSave)) alert(j.error);
+      }
+      window.location.href = "/login";
+      throw new Error("Unauthorized");
+    }
     let detail = "";
     if (ct.includes("application/json")) {
       const j = await res.json().catch(() => null);
@@ -784,13 +806,13 @@ function fillConfigForm(cfg, meta) {
   setIfPresent("cfg-webdav_server-enabled", Boolean(webdav.enabled ?? false));
   setIfPresent("cfg-webdav_server-port", webdav.port ?? 8080);
   setIfPresent("cfg-webdav_server-username", webdav.username ?? "admin");
-  setIfPresent("cfg-webdav_server-password", webdav.password ?? "admin");
+  
 
   const sftp = cfg.sftp_server && typeof cfg.sftp_server === "object" ? cfg.sftp_server : {};
   setIfPresent("cfg-sftp_server-enabled", Boolean(sftp.enabled ?? false));
   setIfPresent("cfg-sftp_server-port", sftp.port ?? 8081);
-  setIfPresent("cfg-sftp_server-username", sftp.username ?? "admin");
-  setIfPresent("cfg-sftp_server-password", sftp.password ?? "admin");
+  setIfPresent("cfg-sftp_server-username", sftp.username ?? "raiduser");
+  
 
   const nfs = cfg.nfs_server && typeof cfg.nfs_server === "object" ? cfg.nfs_server : {};
   setIfPresent("cfg-nfs_server-enabled", Boolean(nfs.enabled ?? false));
@@ -805,13 +827,29 @@ function fillConfigForm(cfg, meta) {
   setIfPresent("cfg-filebrowser-port", fb.port ?? 8082);
   setIfPresent("cfg-filebrowser-state_dir", fb.state_dir ?? "");
   setIfPresent("cfg-filebrowser-username", fb.username ?? "admin");
-  setIfPresent("cfg-filebrowser-password", fb.password ?? "");
+  
   setIfPresent("cfg-filebrowser-image", fb.image ?? "filebrowser/filebrowser");
 
   const webpanel = cfg.webpanel || {};
   setIfPresent("cfg-webpanel-enabled", Boolean(webpanel.enabled ?? true));
   setIfPresent("cfg-webpanel-host", webpanel.host ?? "127.0.0.1");
   setIfPresent("cfg-webpanel-port", webpanel.port ?? 5000);
+  setIfPresent("cfg-webpanel-username", webpanel.username ?? "admin");
+
+  // Passwords are never sent to the browser. An empty field keeps the stored password.
+  const secretsSet = meta?.secrets_set || {};
+  const secretFields = {
+    webpanel: "cfg-webpanel-password",
+    filebrowser: "cfg-filebrowser-password",
+    webdav_server: "cfg-webdav_server-password",
+    sftp_server: "cfg-sftp_server-password",
+  };
+  for (const [section, id] of Object.entries(secretFields)) {
+    const el = $(id);
+    if (!el) continue;
+    el.value = "";
+    el.placeholder = secretsSet[section] ? "•••••••• (leave empty to keep)" : "Not set";
+  }
 
   if (meta?.config_path) $("configPathText").textContent = `Config: ${meta.config_path}`;
 }
@@ -861,13 +899,13 @@ function collectConfigFromForm() {
   base.webdav_server.enabled = readBoolSelect("cfg-webdav_server-enabled", false);
   base.webdav_server.port = readNumber("cfg-webdav_server-port", 8080);
   base.webdav_server.username = readText("cfg-webdav_server-username", base.webdav_server.username || "admin");
-  base.webdav_server.password = readText("cfg-webdav_server-password", base.webdav_server.password || "admin");
+  base.webdav_server.password = readText("cfg-webdav_server-password", "");
 
   base.sftp_server = base.sftp_server && typeof base.sftp_server === "object" ? base.sftp_server : {};
   base.sftp_server.enabled = readBoolSelect("cfg-sftp_server-enabled", false);
   base.sftp_server.port = readNumber("cfg-sftp_server-port", 8081);
-  base.sftp_server.username = readText("cfg-sftp_server-username", base.sftp_server.username || "admin");
-  base.sftp_server.password = readText("cfg-sftp_server-password", base.sftp_server.password || "admin");
+  base.sftp_server.username = readText("cfg-sftp_server-username", base.sftp_server.username || "raiduser");
+  base.sftp_server.password = readText("cfg-sftp_server-password", "");
 
   base.nfs_server = base.nfs_server && typeof base.nfs_server === "object" ? base.nfs_server : {};
   base.nfs_server.enabled = readBoolSelect("cfg-nfs_server-enabled", false);
@@ -882,13 +920,15 @@ function collectConfigFromForm() {
   base.filebrowser.port = readNumber("cfg-filebrowser-port", 8082);
   base.filebrowser.state_dir = readText("cfg-filebrowser-state_dir", base.filebrowser.state_dir || "");
   base.filebrowser.username = readText("cfg-filebrowser-username", base.filebrowser.username || "admin");
-  base.filebrowser.password = readText("cfg-filebrowser-password", base.filebrowser.password || "");
+  base.filebrowser.password = readText("cfg-filebrowser-password", "");
   base.filebrowser.image = readText("cfg-filebrowser-image", base.filebrowser.image || "filebrowser/filebrowser");
 
   base.webpanel = base.webpanel && typeof base.webpanel === "object" ? base.webpanel : {};
   base.webpanel.enabled = readBoolSelect("cfg-webpanel-enabled", true);
   base.webpanel.host = readText("cfg-webpanel-host", "127.0.0.1");
   base.webpanel.port = readNumber("cfg-webpanel-port", 5000);
+  base.webpanel.username = readText("cfg-webpanel-username", "admin");
+  base.webpanel.password = readText("cfg-webpanel-password", "");
 
   return base;
 }
@@ -904,6 +944,8 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
+  pendingConfigSaves += 1;
+  configSaveGeneration += 1;
   try {
     const cfg = collectConfigFromForm();
     const data = await fetchJson("/api/config", {
@@ -916,6 +958,9 @@ async function saveConfig() {
     setSaveStatus(`Saved.${note}`, true);
   } catch (e) {
     setSaveStatus(`Failed to save: ${String(e.message || e)}`, false);
+  } finally {
+    pendingConfigSaves -= 1;
+    configSaveGeneration += 1;
   }
 }
 
@@ -988,6 +1033,42 @@ function configInit() {
 async function boot() {
   navInit();
   configInit();
+  const logoutBtn = $("logoutBtn");
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", async () => {
+      try {
+        // JSON request: /logout answers with JSON instead of redirecting.
+        // Give up after 10 s if the server does not answer at all.
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 10000);
+        let res;
+        try {
+          res = await fetch("/logout", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+            signal: ctrl.signal,
+          });
+        } catch (err) {
+          throw new Error(err.name === "AbortError" ? "the server did not answer. Please try again." : String(err.message || err));
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!res.ok) {
+          // Do not wait forever for the error text: fall back to the status.
+          const body = await Promise.race([
+            res.json().catch(() => ({})),
+            new Promise((resolve) => setTimeout(() => resolve({}), 3000)),
+          ]);
+          throw new Error(body.error || `HTTP ${res.status}. Please try again.`);
+        }
+      } catch (e) {
+        alert(`Log out failed: ${String(e.message || e)}`);
+        return;
+      }
+      window.location.href = "/login";
+    });
+  }
   $("refreshNow").addEventListener("click", loadStatsOnce);
   await loadConfig();
   await loadStatsOnce();

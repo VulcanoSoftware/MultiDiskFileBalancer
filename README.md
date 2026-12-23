@@ -142,10 +142,15 @@ The result: all files are accessible as if they were on **one single disk**, reg
 A built-in web UI served by Flask at `http://<host>:5000` (configurable).
 
 - **Dashboard:** live stats — files moved, bytes transferred, last action, disk usage charts, insights
-- **Config editor:** view and save `config.yml` directly from the browser
+- **Config editor:** view and save `config.yml` directly from the browser. Saving writes a new file next to `config.yml` and swaps it in, so the program needs write access to the folder. It keeps the file's owner, mode and ACL; if it cannot, the save is refused and `config.yml` stays as it was
 - Uptime display and service status overview
 - Accessible via `/` or `/panel`
 - Configured via the `webpanel` section in `config.yml`
+- **Login required:** sessions end after 30 minutes (or 30 minutes of inactivity); 5 failed logins lock a client out for 15 minutes
+- **Password:** asked on first start, or put `password: 'your password'` under `webpanel` in `config.yml` (at least 8 characters, not `changeme`; a shorter one is ignored and you are asked again). On the next start or login it is replaced by a `password_hash`. If `config.yml` is read-only, the plain password stays in the file (a warning is logged), so keep `config.yml` readable only for you
+- **Going back to an older version:** older versions have no login at all, so anyone who can reach the panel can read and change the settings. Before downgrading, set `webpanel.enabled: false` unless something else in front of the panel asks for a login. `host: 127.0.0.1` is only enough if no reverse proxy forwards outside requests to the panel; otherwise also turn off that proxy route or make the proxy ask for a login. Older versions also do not know the login settings: they print them in their startup log and drop them when their panel saves `config.yml`. Before downgrading, move `webpanel.username`, `webpanel.password_hash`, any plain `webpanel.password` and `webpanel.trusted_proxies` out of `config.yml` into a copy only you can read, and put them back before you upgrade again (otherwise you are asked for a new password on the next start). If an older version already ran with them in the file, delete its startup log and choose a new panel password
+- **WebDAV / SFTP:** the panel refuses to save either service as enabled without a password
+- **Remote access:** the panel speaks plain HTTP. Outside your local network, put it behind a reverse proxy with HTTPS. The login limit counts failed attempts per client address; behind a reverse proxy every user has the proxy's address, so set `trusted_proxies` under `webpanel` to the number of proxies in front of the panel (usually `1`). Only do that when the panel cannot be reached directly, because the client address is then taken from the `X-Forwarded-For` header
 
 ---
 
@@ -315,13 +320,15 @@ webpanel:
   enabled: true
   host: 0.0.0.0
   port: 5000
+  username: admin
+  password: 'choose a strong password'   # replaced by password_hash on first start
 
 filebrowser:
   enabled: false
   port: 8082
   state_dir: /var/lib/multidisk-filebalancer/filebrowser
   username: admin
-  password: changeme123456
+  password: 'choose a strong password'   # min. 12 characters; asked at start if empty
   credentials_initialized: false
 ```
 

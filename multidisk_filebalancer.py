@@ -11,13 +11,19 @@ import stat
 import errno
 import sys
 import hashlib
+import hmac
+import getpass
+import secrets
+import tempfile
 import signal
 import atexit
 import subprocess
 import logging
 import platform
 from asyncssh.sftp import SFTPName, SFTPAttrs, FXF_READ, FXF_WRITE, FXF_APPEND, FXF_CREAT, FXF_TRUNC
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, session, redirect, g
+from flask.sessions import SecureCookieSessionInterface
+from werkzeug.security import generate_password_hash, check_password_hash
 
 logger = logging.getLogger("multidisk_filebalancer.vfs")
 
@@ -745,9 +751,61 @@ def _install_docker_if_missing(webhook_url):
     return True, attempted, docker_exe
 
 
+def _filebrowser_check_password(candidate):
+    """(password, None) if usable, else (None, 'empty' | 'too_short' | 'known_default')."""
+    candidate = str(candidate or "").strip()
+    if not candidate:
+        return None, "empty"
+    if candidate in _FILEBROWSER_KNOWN_DEFAULTS:
+        return None, "known_default"
+    if len(candidate) < 12:
+        return None, "too_short"
+    return candidate, None
+
+
+class _ConfigChangedMeanwhile(Exception):
+    """config.yml changed while a startup step waited for input."""
+
+
+def _filebrowser_account_unchanged(disk_fb, snapshot, own_state_dir=""):
+    """True if config.yml still has the Filebrowser account this start read.
+
+    An empty username means 'admin'. The folder may still be empty, or be
+    the one this start filled in itself (own_state_dir).
+    """
+    def norm(v):
+        return str(v or "").strip()
+    def user(v):
+        return norm(v) or "admin"
+    disk_dir, snap_dir = norm(disk_fb.get("state_dir")), norm(snapshot.get("state_dir"))
+    if snap_dir:
+        dir_ok = disk_dir == snap_dir
+    else:
+        dir_ok = disk_dir in ("", norm(own_state_dir))
+    return (
+        user(disk_fb.get("username")) == user(snapshot.get("username"))
+        and norm(disk_fb.get("password")) == norm(snapshot.get("password"))
+        and dir_ok
+    )
+
+
+def _filebrowser_superseded(snapshot, own_state_dir):
+    """True if the web panel saved other Filebrowser account details since this start read them."""
+    try:
+        with _config_file_lock:
+            cfg = _load_config_from_disk()
+    except Exception:
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    disk_fb = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
+    return not _filebrowser_account_unchanged(disk_fb, snapshot, own_state_dir)
+
+
 def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
     if not isinstance(filebrowser_config, dict):
         filebrowser_config = {}
+    fb_snapshot = dict(filebrowser_config)
     enabled = _coerce_bool(filebrowser_config.get("enabled", True), True)
     if not enabled:
         return
@@ -776,10 +834,16 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
         selected_port = _coerce_int(port_input, default=default_port, min_value=1, max_value=65535)
         filebrowser_config["port"] = selected_port
         try:
-            cfg = _load_config_from_disk()
-            if isinstance(cfg, dict):
-                cfg["filebrowser"] = dict(filebrowser_config)
-                _save_config_to_disk(cfg)
+            with _config_file_lock:
+                cfg = _load_config_from_disk()
+                if isinstance(cfg, dict):
+                    # Only the port: other Filebrowser fields may have been
+                    # saved from the web panel while we asked.
+                    cfg_fb = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
+                    if cfg_fb.get("port") is None:
+                        cfg_fb["port"] = selected_port
+                        cfg["filebrowser"] = cfg_fb
+                        _save_config_to_disk(cfg)
         except Exception:
             pass
 
@@ -804,14 +868,15 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
                     image = pinned_image
                     filebrowser_config["image"] = pinned_image
                     try:
-                        cfg = _load_config_from_disk()
-                        if isinstance(cfg, dict):
-                            cfg_fb = cfg.get("filebrowser")
-                            if not isinstance(cfg_fb, dict):
-                                cfg_fb = {}
-                            cfg_fb["image"] = pinned_image
-                            cfg["filebrowser"] = cfg_fb
-                            _save_config_to_disk(cfg)
+                        with _config_file_lock:
+                            cfg = _load_config_from_disk()
+                            if isinstance(cfg, dict):
+                                cfg_fb = cfg.get("filebrowser")
+                                if not isinstance(cfg_fb, dict):
+                                    cfg_fb = {}
+                                cfg_fb["image"] = pinned_image
+                                cfg["filebrowser"] = cfg_fb
+                                _save_config_to_disk(cfg)
                     except Exception:
                         pass
     except Exception:
@@ -832,16 +897,24 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
         state_dir = state_input or default_state_dir
         filebrowser_config["state_dir"] = state_dir
         try:
-            cfg = _load_config_from_disk()
-            if isinstance(cfg, dict):
-                cfg_fb = cfg.get("filebrowser")
-                if not isinstance(cfg_fb, dict):
-                    cfg_fb = {}
-                cfg_fb["state_dir"] = state_dir
-                if "port" in filebrowser_config:
-                    cfg_fb["port"] = filebrowser_config.get("port")
-                cfg["filebrowser"] = cfg_fb
-                _save_config_to_disk(cfg)
+            with _config_file_lock:
+                cfg = _load_config_from_disk()
+                if isinstance(cfg, dict):
+                    cfg_fb = cfg.get("filebrowser")
+                    if not isinstance(cfg_fb, dict):
+                        cfg_fb = {}
+                    if str(cfg_fb.get("state_dir") or "").strip():
+                        # Saved from the web panel while we waited: keep that
+                        # folder together with its own account and password.
+                        raise _ConfigChangedMeanwhile()
+                    cfg_fb["state_dir"] = state_dir
+                    if "port" in filebrowser_config:
+                        cfg_fb["port"] = filebrowser_config.get("port")
+                    cfg["filebrowser"] = cfg_fb
+                    _save_config_to_disk(cfg)
+        except _ConfigChangedMeanwhile:
+            print_and_discord("Filebrowser: its settings were changed in config.yml (web panel) while starting. Not started now; restart to use the new settings.", webhook_url)
+            return
         except Exception:
             pass
 
@@ -884,10 +957,12 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
     password = None
     configured_password = str(filebrowser_config.get("password") or "").strip()
     if configured_password:
-        if len(configured_password) < 12:
+        password, problem = _filebrowser_check_password(configured_password)
+        if problem == "known_default":
+            # The old example password is public: ask for a real one instead.
+            print_and_discord("Filebrowser: the password in config.yml is the published example password; choose a new one.", webhook_url)
+        elif problem == "too_short":
             print_and_discord("Filebrowser: password in config.yml is too short (min 12). Update is skipped.", webhook_url)
-        else:
-            password = configured_password
 
     need_credentials = (is_first_db_boot or not _coerce_bool(filebrowser_config.get("credentials_initialized", False), False))
     if need_credentials and not password:
@@ -900,13 +975,16 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
             if p1 != p2:
                 print("Passwords do not match. Try again.")
                 continue
-            if not p1:
+            password, problem = _filebrowser_check_password(p1)
+            if problem == "empty":
                 print("Password cannot be empty.")
                 continue
-            if len(p1) < 12:
+            if problem == "too_short":
                 print("Password is too short. Minimum length is 12.")
                 continue
-            password = p1
+            if problem == "known_default":
+                print("That is the published example password. Choose another one.")
+                continue
             break
 
     def _docker_run_filebrowser_cli(args, timeout=120):
@@ -929,6 +1007,12 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
             timeout=timeout,
         )
 
+    if _filebrowser_superseded(fb_snapshot, state_dir):
+        # Do not touch a database or start a container for details that the
+        # web panel has replaced meanwhile; the next start uses the new ones.
+        print_and_discord("Filebrowser: its account or folder was changed in config.yml while starting. Not started now; restart to use the new settings.", webhook_url)
+        return
+
     if password:
         rc_init, out_init = _docker_run_filebrowser_cli(["config", "init", "-d", db_path_in_container, "-r", "/srv"], timeout=120)
         if rc_init != 0 and not os.path.exists(os.path.join(database_dir, "filebrowser.db")):
@@ -949,19 +1033,29 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
         filebrowser_config["password"] = password
         filebrowser_config["credentials_initialized"] = True
         try:
-            cfg = _load_config_from_disk()
-            if isinstance(cfg, dict):
-                cfg_fb = cfg.get("filebrowser")
-                if not isinstance(cfg_fb, dict):
-                    cfg_fb = {}
-                cfg_fb["username"] = username
-                cfg_fb["password"] = password
-                cfg_fb["credentials_initialized"] = True
-                cfg_fb["state_dir"] = state_dir
-                cfg["filebrowser"] = cfg_fb
-                _save_config_to_disk(cfg)
+            with _config_file_lock:
+                cfg = _load_config_from_disk()
+                if isinstance(cfg, dict):
+                    cfg_fb = cfg.get("filebrowser")
+                    if not isinstance(cfg_fb, dict):
+                        cfg_fb = {}
+                    if not _filebrowser_account_unchanged(cfg_fb, fb_snapshot, state_dir):
+                        # The web panel saved other Filebrowser details while
+                        # we asked: do not mix them with ours.
+                        raise _ConfigChangedMeanwhile()
+                    cfg_fb["username"] = username
+                    cfg_fb["password"] = password
+                    cfg_fb["credentials_initialized"] = True
+                    cfg_fb["state_dir"] = state_dir
+                    cfg["filebrowser"] = cfg_fb
+                    _save_config_to_disk(cfg)
+                    # From now on our own saved details are the expected ones.
+                    fb_snapshot = dict(cfg_fb)
+        except _ConfigChangedMeanwhile:
+            print_and_discord("Filebrowser: its settings were changed in config.yml (web panel) while starting. Not started now; restart to use the new settings.", webhook_url)
+            return
         except Exception:
-            pass
+            print_and_discord("Filebrowser: the account was set up, but saving it to config.yml failed. You may be asked for it again on the next start.", webhook_url)
         rc_verify, out_verify = _docker_run_filebrowser_cli(["users", "find", username, "-d", db_path_in_container], timeout=60)
         if rc_verify == 0:
             print_and_discord(f"Filebrowser credentials ready. Log in with user: {username}", webhook_url)
@@ -985,6 +1079,12 @@ def start_filebrowser_docker(filebrowser_config, fuse_mount_point, webhook_url):
             )
     except Exception:
         pass
+
+    if _filebrowser_superseded(fb_snapshot, state_dir):
+        # Changed in the web panel while the account was being set up: do not
+        # start a container for the old details.
+        print_and_discord("Filebrowser: its account or folder was changed in config.yml while starting. Not started now; restart to use the new settings.", webhook_url)
+        return
 
     _, existing = _docker_run_capture(
         docker_exe,
@@ -2289,6 +2389,8 @@ def save_config_if_missing(config_data, config_path=config_path):
     webpanel_enabled = _coerce_bool(webpanel_config.get('enabled', True), True)
     webpanel_host = str(webpanel_config.get('host', '0.0.0.0'))
     webpanel_port = _coerce_int(webpanel_config.get('port', 5000), default=5000, min_value=1, max_value=65535)
+    webpanel_username = str(webpanel_config.get('username') or 'admin').strip() or 'admin'
+    webpanel_secret_hash = str(webpanel_config.get('password_hash') or '').strip()
 
     filebrowser_enabled = _coerce_bool(filebrowser_config.get('enabled', True), True)
     filebrowser_port = _coerce_int(filebrowser_config.get('port', 8082), default=8082, min_value=1, max_value=65535)
@@ -2423,14 +2525,19 @@ def save_config_if_missing(config_data, config_path=config_path):
     lines.append(f"  port: {filebrowser_port}")
     lines.append(f"  state_dir: {filebrowser_state_dir}")
     lines.append(f"  username: {filebrowser_username}")
-    lines.append(f"  password: '{filebrowser_password}'")
+    lines.append(f"  password: {_yaml_single_quoted(filebrowser_password)}")
     lines.append(f"  credentials_initialized: {_bool_to_yaml(filebrowser_credentials_initialized)}")
     lines.append("")
     lines.append("webpanel:")
     lines.append(f"  enabled: {_bool_to_yaml(webpanel_enabled)}")
     lines.append(f"  host: {webpanel_host}")
     lines.append(f"  port: {webpanel_port}")
+    lines.append(f"  username: {_yaml_single_quoted(webpanel_username)}")
+    lines.append(f"  password_hash: {_yaml_single_quoted(webpanel_secret_hash)}")
 
+    # Create the file readable only for its owner before it gets the password hash.
+    os.close(os.open(config_path, os.O_WRONLY | os.O_CREAT, 0o600))
+    os.chmod(config_path, 0o600)
     with open(config_path, 'w', encoding='utf-8') as config_file:
         config_file.write("\n".join(lines) + "\n")
 
@@ -2441,7 +2548,7 @@ def read_config(config_path=config_path):
             if isinstance(config_data, dict) and 's3_server' in config_data:
                 config_data.pop('s3_server', None)
             print(f"Config loaded from: {os.path.abspath(config_path)}")
-            print(f"Config data: {config_data}")
+            print(f"Config data: {_redact_config_for_log(config_data)}")
             return config_data
     return None
 
@@ -2461,9 +2568,128 @@ def _load_config_from_disk():
     return cfg
 
 
+# Every read-modify-write of config.yml (web panel, Filebrowser setup) holds
+# this lock, so one writer cannot overwrite another writer's change.
+_config_file_lock = threading.RLock()
+
+
 def _save_config_to_disk(cfg):
-    with open(config_path, 'w', encoding='utf-8') as f:
-        yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+    # Write a temporary file next to config.yml and swap it in, so an
+    # interrupted save never leaves a truncated config behind.
+    # realpath: if config.yml is a symlink, replace the file it points to.
+    target = os.path.realpath(config_path)
+    target_dir = os.path.dirname(target) or "."
+    # Swapping in a new file only needs a writable folder. Keep a read-only
+    # config.yml read-only: refuse just as a direct write would.
+    if os.path.exists(target) and not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, "config.yml is read-only", target)
+    _remove_orphan_config_temp_files(target_dir)
+    # mkstemp creates the file with mode 0600 and an unpredictable name,
+    # before any secret is written to it.
+    fd, tmp_path = tempfile.mkstemp(prefix=".config.yml.", suffix=".tmp", dir=target_dir)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            _write_config_stream(cfg, f)
+        if not _copy_config_file_owner_and_mode(target, tmp_path):
+            # The new file cannot get the same owner, mode or ACL: leave
+            # config.yml untouched rather than change who may read it.
+            raise PermissionError(errno.EPERM, "cannot keep the owner, mode or ACL of config.yml", target)
+        os.replace(tmp_path, target)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+_CONFIG_TEMP_ORPHAN_AGE_SECONDS = 300
+
+
+def _remove_orphan_config_temp_files(target_dir):
+    """Delete temporary config copies left by a save that was killed mid-way.
+
+    They may hold passwords. Only files older than a few minutes are removed,
+    so a save running at the same moment keeps its own file.
+    """
+    now = time.time()
+    try:
+        names = os.listdir(target_dir)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith(".config.yml.") and name.endswith(".tmp")):
+            continue
+        path = os.path.join(target_dir, name)
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and now - st.st_mtime > _CONFIG_TEMP_ORPHAN_AGE_SECONDS:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _write_config_stream(cfg, f):
+    yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+    f.flush()
+    os.fsync(f.fileno())
+
+
+# Extended attributes that decide who may read a file: POSIX and NFSv4 ACLs
+# and the SELinux label.
+_ACCESS_XATTRS = ("system.posix_acl_access", "system.nfs4_acl", "security.selinux")
+_XATTR_UNSUPPORTED_ERRNOS = {getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP") if hasattr(errno, n)}
+
+
+def _read_access_xattrs(path):
+    """{name: value} of the access-control attributes of path, or None on an error.
+
+    A file system without extended attributes counts as having none.
+    """
+    if not hasattr(os, "listxattr"):
+        return {}
+    try:
+        names = [n for n in os.listxattr(path) if n in _ACCESS_XATTRS]
+        return {n: os.getxattr(path, n) for n in names}
+    except OSError as exc:
+        if exc.errno in _XATTR_UNSUPPORTED_ERRNOS:
+            return {}
+        return None
+
+
+def _copy_config_file_owner_and_mode(target, tmp_path):
+    """Give the new file exactly the owner, group, mode and access attributes of the old one.
+
+    The ACL is set before the final mode, so the new file never allows more
+    than the old one. Returns False if the result cannot be made to match;
+    the caller then keeps the old file.
+    """
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        return True  # new config file: keep mode 0600
+    except OSError:
+        return False
+    want = _read_access_xattrs(target)
+    have = _read_access_xattrs(tmp_path)
+    if want is None or have is None:
+        return False
+    try:
+        tmp_st = os.stat(tmp_path)
+        if hasattr(os, "chown") and (tmp_st.st_uid, tmp_st.st_gid) != (st.st_uid, st.st_gid):
+            os.chown(tmp_path, st.st_uid, st.st_gid)
+        for name in sorted(set(want) | set(have)):
+            if name not in want:
+                os.removexattr(tmp_path, name)  # e.g. a default ACL inherited from the folder
+            elif have.get(name) != want[name]:
+                os.setxattr(tmp_path, name, want[name])
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        new_st = os.stat(tmp_path)
+    except OSError:
+        return False
+    same_owner = (new_st.st_uid, new_st.st_gid) == (st.st_uid, st.st_gid)
+    same_mode = stat.S_IMODE(new_st.st_mode) == stat.S_IMODE(st.st_mode)
+    return same_owner and same_mode and _read_access_xattrs(tmp_path) == want
 
 
 def _coerce_int(value, default=None, min_value=None, max_value=None):
@@ -2587,7 +2813,14 @@ def _normalize_config_for_runtime(cfg):
         'enabled': _coerce_bool(webpanel.get('enabled', True), True),
         'host': str(webpanel.get('host', '127.0.0.1')),
         'port': _coerce_int(webpanel.get('port', 5000), default=5000, min_value=1, max_value=65535),
+        'username': str(webpanel.get('username') or 'admin').strip() or 'admin',
+        'password_hash': str(webpanel.get('password_hash') or '').strip(),
+        'trusted_proxies': _coerce_int(webpanel.get('trusted_proxies', 0), default=0, min_value=0, max_value=5),
     }
+    # A plain 'password' is only kept as input: it is hashed and removed on load.
+    plain = str(webpanel.get('password') or '').strip()
+    if plain:
+        out['webpanel']['password'] = plain
 
     filebrowser = out.get('filebrowser')
     if not isinstance(filebrowser, dict):
@@ -2604,6 +2837,13 @@ def _normalize_config_for_runtime(cfg):
         'credentials_initialized': _coerce_bool(filebrowser.get('credentials_initialized', False), False),
     }
     return out
+
+
+_CONFIG_VALIDATION_MESSAGES = {m: m for m in (
+    "disks is required and must contain at least 1 item",
+    "Each disk must have a name and path",
+    "src (or src_folders[0]) is required",
+)}
 
 
 def _validate_config_for_save(cfg):
@@ -2847,8 +3087,610 @@ def _build_insights(cfg, disks_usage, snapshot):
     return insights
 
 
+WEBPANEL_MIN_PASS_LENGTH = 8
+WEBPANEL_INSECURE_PASS_VALUES = {"changeme"}
+WEBPANEL_LOGIN_MAX_FAILURES = 5
+WEBPANEL_LOGIN_WINDOW_SECONDS = 15 * 60
+WEBPANEL_LOGIN_LOCKOUT_SECONDS = 15 * 60
+
+# Sections whose plain 'password' is never sent to the browser. An empty
+# password from the browser keeps the stored one; there is no default value.
+# The web panel only stores a hash ('password_hash') and is handled separately.
+# Example password from older docs and generated configs; never accepted.
+_FILEBROWSER_KNOWN_DEFAULTS = {"changeme123456"}
+_SECRET_PASSWORD_SECTIONS = ('filebrowser', 'webdav_server', 'sftp_server')
+# Username each section falls back to when none is set.
+_SECRET_SECTION_DEFAULT_USERS = {'filebrowser': 'admin', 'webdav_server': 'admin', 'sftp_server': 'raiduser'}
+# Network services that must not be enabled without a password.
+_SERVICES_REQUIRING_PASSWORD = {'webdav_server': 'WebDAV', 'sftp_server': 'SFTP'}
+
+
+_WEBPANEL_PASS_PROBLEM_MESSAGES = {
+    "missing": "Password is required.",
+    "insecure": "This password is not allowed, choose another one.",
+    "too_short": f"Password must be at least {WEBPANEL_MIN_PASS_LENGTH} characters.",
+}
+
+
+def _webpanel_pass_problem(value, check_length=True):
+    """Return a key of _WEBPANEL_PASS_PROBLEM_MESSAGES, or None when the value is fine.
+
+    Validates the value that is actually stored: config loading strips it.
+    """
+    value = str(value or "").strip()
+    if not value:
+        return "missing"
+    if value in WEBPANEL_INSECURE_PASS_VALUES:
+        return "insecure"
+    if check_length and len(value) < WEBPANEL_MIN_PASS_LENGTH:
+        return "too_short"
+    return None
+
+
+def _webpanel_hash_pass(value):
+    return generate_password_hash(str(value).strip())
+
+
+def _webpanel_hash_usable(stored_hash):
+    stored_hash = str(stored_hash or "")
+    return "$" in stored_hash
+
+
+def _webpanel_plain_pass_to_hash(cfg, hash_cache=None):
+    """Replace a plain webpanel.password with webpanel.password_hash.
+
+    Returns (cfg, changed). A plain value that the panel would refuse (empty,
+    'changeme' or too short) is dropped without being hashed, so the login
+    stays disabled until a valid password is set. With a
+    hash_cache dict, the same plain value always gives the same hash, also
+    when config.yml could not be rewritten.
+    """
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('webpanel'), dict):
+        return cfg, False
+    webpanel = cfg['webpanel']
+    if 'password' not in webpanel:
+        return cfg, False
+    webpanel = dict(webpanel)
+    plain = webpanel.pop('password', None)
+    if _webpanel_pass_problem(plain) is None:
+        plain = str(plain).strip()
+        if hash_cache is None:
+            webpanel['password_hash'] = _webpanel_hash_pass(plain)
+        else:
+            if plain not in hash_cache:
+                hash_cache.clear()
+                hash_cache[plain] = _webpanel_hash_pass(plain)
+            webpanel['password_hash'] = hash_cache[plain]
+    cfg = dict(cfg)
+    cfg['webpanel'] = webpanel
+    return cfg, True
+
+
+_CONFIG_REDACT_MARKERS = ("password", "passwd", "secret", "token", "webhook")
+
+
+def _redact_config_for_log(value):
+    """Copy of a config with every password, hash, token and webhook hidden."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if any(marker in str(key).lower() for marker in _CONFIG_REDACT_MARKERS):
+                out[key] = "***" if item not in (None, "") else item
+            else:
+                out[key] = _redact_config_for_log(item)
+        return out
+    if isinstance(value, list):
+        return [_redact_config_for_log(item) for item in value]
+    return value
+
+
+def _yaml_single_quoted(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _mask_config_secrets(cfg):
+    """Copy of cfg with all passwords blanked, plus which ones are set."""
+    out = dict(cfg or {})
+    secrets_set = {}
+    for section in _SECRET_PASSWORD_SECTIONS:
+        sec = out.get(section)
+        if not isinstance(sec, dict):
+            continue
+        sec = dict(sec)
+        secrets_set[section] = bool(str(sec.get('password') or ""))
+        sec['password'] = ""
+        out[section] = sec
+    webpanel = out.get('webpanel')
+    if isinstance(webpanel, dict):
+        webpanel = dict(webpanel)
+        secrets_set['webpanel'] = _webpanel_hash_usable(webpanel.pop('password_hash', ""))
+        webpanel['password'] = ""
+        out['webpanel'] = webpanel
+    return out, secrets_set
+
+
+_SECRET_SECTION_LABELS = {'filebrowser': 'Filebrowser', 'webdav_server': 'WebDAV', 'sftp_server': 'SFTP'}
+
+
+def _secret_account_key(section, sec):
+    """What a stored password belongs to: the username, and for Filebrowser its data folder."""
+    sec = sec if isinstance(sec, dict) else {}
+    default_user = _SECRET_SECTION_DEFAULT_USERS.get(section, "")
+    key = [str(sec.get('username') or "").strip() or default_user]
+    if section == 'filebrowser':
+        key.append(str(sec.get('state_dir') or "").strip())
+    return tuple(key)
+
+
+def _secret_account_changes(incoming, on_disk):
+    """Labels of services whose account changes while the browser sent no new password.
+
+    The stored password must not move to another account, and dropping it
+    would leave the new account without one, so such a save is refused.
+    """
+    if not isinstance(incoming, dict):
+        return []
+    on_disk = on_disk if isinstance(on_disk, dict) else {}
+    changed = []
+    for section in _SECRET_PASSWORD_SECTIONS:
+        sec = incoming.get(section)
+        disk_sec = on_disk.get(section)
+        if not isinstance(sec, dict) or not isinstance(disk_sec, dict):
+            continue
+        if str(sec.get('password') or "").strip() or not str(disk_sec.get('password') or ""):
+            continue
+        if _secret_account_key(section, sec) != _secret_account_key(section, disk_sec):
+            changed.append(_SECRET_SECTION_LABELS.get(section, section))
+    return changed
+
+
+def _merge_config_secrets(incoming, on_disk):
+    """An empty password from the browser means 'keep the current one'.
+
+    Only for the same account: a stored password is never paired with a
+    different username or Filebrowser data folder (for example from a form
+    loaded before those changed on disk). A kept password keeps its setup
+    state too, and a section with a password always names its user, so the
+    service never falls back to anonymous access.
+    """
+    if not isinstance(incoming, dict):
+        return incoming
+    on_disk = on_disk if isinstance(on_disk, dict) else {}
+    out = dict(incoming)
+    for section in _SECRET_PASSWORD_SECTIONS:
+        sec = out.get(section)
+        if not isinstance(sec, dict):
+            continue
+        sec = dict(sec)
+        if str(sec.get('password') or "").strip() == "":
+            disk_sec = on_disk.get(section) if isinstance(on_disk.get(section), dict) else {}
+            disk_pw = str(disk_sec.get('password') or "")
+            if disk_pw and _secret_account_key(section, sec) == _secret_account_key(section, disk_sec):
+                sec['password'] = disk_pw
+                if 'credentials_initialized' in disk_sec:
+                    sec['credentials_initialized'] = disk_sec['credentials_initialized']
+            else:
+                sec.pop('password', None)
+        if str(sec.get('password') or "").strip() and not str(sec.get('username') or "").strip():
+            sec['username'] = _SECRET_SECTION_DEFAULT_USERS.get(section, "admin")
+        out[section] = sec
+    return out
+
+
+def _services_missing_password(cfg):
+    """Names of enabled network services that have no password."""
+    missing = []
+    for section, label in _SERVICES_REQUIRING_PASSWORD.items():
+        sec = cfg.get(section) if isinstance(cfg, dict) else None
+        if not isinstance(sec, dict):
+            continue
+        if _coerce_bool(sec.get('enabled', False), False) and not str(sec.get('password') or "").strip():
+            missing.append(label)
+    return missing
+
+
+def _prompt_webpanel_credentials(default_username="admin"):
+    """Ask for web panel credentials. Returns (username, hash of the password)."""
+    print("The web panel requires a username and password.")
+    username = input(f"Web panel username (default {default_username}): ").strip() or default_username
+    while True:
+        first = getpass.getpass("Web panel password: ")
+        problem = _webpanel_pass_problem(first)
+        if problem:
+            print(_WEBPANEL_PASS_PROBLEM_MESSAGES[problem])
+            continue
+        second = getpass.getpass("Web panel password (again): ")
+        if first != second:
+            print("Passwords do not match.")
+            continue
+        return username, _webpanel_hash_pass(first)
+
+
+def _ensure_webpanel_login(config, webhook_url):
+    """Make sure an enabled web panel has a real password before it starts.
+
+    A plain webpanel.password in config.yml is replaced by its hash. Without a
+    usable password the user is asked for one (when interactive).
+    """
+    config, _ = _webpanel_plain_pass_to_hash(config)
+    webpanel = dict(config.get('webpanel') or {}) if isinstance(config.get('webpanel'), dict) else {}
+
+    disk_cfg = _load_config_from_disk()
+    disk_changed = False
+    if disk_cfg:
+        disk_cfg, disk_changed = _webpanel_plain_pass_to_hash(disk_cfg)
+    if not _coerce_bool(webpanel.get('enabled', True), True):
+        # Still replace a plain password on disk, even with the panel off.
+        if disk_changed:
+            _save_config_quietly(disk_cfg, webhook_url)
+        config = dict(config)
+        config['webpanel'] = webpanel
+        return config
+    if disk_cfg:
+        disk_webpanel = disk_cfg.get('webpanel') if isinstance(disk_cfg.get('webpanel'), dict) else {}
+        if _webpanel_hash_usable(disk_webpanel.get('password_hash')):
+            webpanel['username'] = str(disk_webpanel.get('username') or webpanel.get('username') or 'admin')
+            webpanel['password_hash'] = disk_webpanel['password_hash']
+
+    if not _webpanel_hash_usable(webpanel.get('password_hash')):
+        interactive = False
+        try:
+            interactive = sys.stdin is not None and sys.stdin.isatty()
+        except Exception:
+            interactive = False
+        if not interactive:
+            if disk_changed:
+                _save_config_quietly(disk_cfg, webhook_url)
+            print_and_discord(
+                "Web panel login is disabled: set webpanel.password in config.yml "
+                f"(at least {WEBPANEL_MIN_PASS_LENGTH} characters, not 'changeme'). "
+                "It is replaced by a hash on the next start.",
+                webhook_url,
+            )
+            config = dict(config)
+            config['webpanel'] = webpanel
+            return config
+        default_username = str(webpanel.get('username') or 'admin').strip() or 'admin'
+        username, new_hash = _prompt_webpanel_credentials(default_username)
+        webpanel['username'] = username
+        webpanel['password_hash'] = new_hash
+        if disk_cfg:
+            disk_webpanel = dict(disk_cfg.get('webpanel') or {}) if isinstance(disk_cfg.get('webpanel'), dict) else {}
+            disk_webpanel['username'] = username
+            disk_webpanel['password_hash'] = new_hash
+            disk_cfg = dict(disk_cfg)
+            disk_cfg['webpanel'] = disk_webpanel
+            disk_changed = True
+
+    if disk_cfg and disk_changed:
+        _save_config_quietly(disk_cfg, webhook_url)
+    config = dict(config)
+    config['webpanel'] = webpanel
+    return config
+
+
+def _save_config_quietly(cfg, webhook_url):
+    try:
+        _save_config_to_disk(cfg)
+    except Exception as exc:
+        print_and_discord(f"Could not save web panel credentials to config.yml: {exc}", webhook_url)
+
+
 def _create_webpanel_app():
     app = Flask(__name__)
+    app.secret_key = os.urandom(32)
+    _startup_wp = (_load_config_from_disk() or {}).get("webpanel")
+    trusted_proxies = _coerce_int((_startup_wp or {}).get("trusted_proxies", 0) if isinstance(_startup_wp, dict) else 0,
+                                  default=0, min_value=0, max_value=5)
+    if trusted_proxies:
+        # Behind that many reverse proxies, the client address for the login
+        # limit comes from their X-Forwarded-For header (only then).
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_proxies)
+    app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
+    # The session cookie is not sent with requests that other sites start in
+    # the background (forms posted, images, scripts).
+    app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+    # Do not resend the session cookie with every response (see check_auth).
+    app.config['SESSION_REFRESH_EACH_REQUEST'] = False
+
+    login_failures = {}
+    login_sweep = {"last": 0.0}
+    login_lock = threading.Lock()
+
+    def _client_key():
+        return request.remote_addr or "unknown"
+
+    def _lockout_remaining(key, now):
+        with login_lock:
+            entry = login_failures.get(key)
+            if not entry:
+                return 0
+            locked_until = entry.get('locked_until', 0)
+            if locked_until > now:
+                return int(locked_until - now) + 1
+            return 0
+
+    def _record_failure(key, now):
+        with login_lock:
+            entry = login_failures.setdefault(key, {'times': [], 'locked_until': 0})
+            entry['times'] = [t for t in entry['times'] if now - t < WEBPANEL_LOGIN_WINDOW_SECONDS]
+            entry['times'].append(now)
+            if len(entry['times']) >= WEBPANEL_LOGIN_MAX_FAILURES:
+                entry['locked_until'] = now + WEBPANEL_LOGIN_LOCKOUT_SECONDS
+                entry['times'] = []
+            # Forget stale entries (at most once a minute) so the dict cannot
+            # grow without bound, also for clients that never come back.
+            if now - login_sweep['last'] >= 60:
+                login_sweep['last'] = now
+                for k in list(login_failures):
+                    v = login_failures[k]
+                    v['times'] = [t for t in v['times'] if now - t < WEBPANEL_LOGIN_WINDOW_SECONDS]
+                    if not v['times'] and v.get('locked_until', 0) <= now:
+                        login_failures.pop(k, None)
+
+    def _clear_failures(key):
+        with login_lock:
+            login_failures.pop(key, None)
+
+    config_lock = _config_file_lock
+    cred_state = {'key': None, 'token': None}
+    # Server-side list of logged-in sessions: id -> absolute expiry time.
+    # Logging out removes the id, so a copied or late-arriving cookie is useless.
+    active_sessions = {}
+    session_lifetime = 1800  # 30 minutes in seconds
+
+    def _start_server_session(now, expires_at=None):
+        sid = secrets.token_urlsafe(32)
+        with login_lock:
+            for old_sid in [k for k, exp in active_sessions.items() if exp <= now]:
+                active_sessions.pop(old_sid, None)
+            for old_sid in [k for k, (_new, exp, _at) in rotated_sessions.items() if exp <= now]:
+                rotated_sessions.pop(old_sid, None)
+            active_sessions[sid] = expires_at if expires_at is not None else now + session_lifetime
+        return sid
+
+    def _server_session_valid(sid, now):
+        if not sid:
+            return False
+        with login_lock:
+            expires = active_sessions.get(sid)
+            if expires is None:
+                return False
+            if expires <= now:
+                active_sessions.pop(sid, None)
+                return False
+            return True
+
+    # old session id -> (replacement id, its expiry, rotation time), so a
+    # logout sent with the old cookie also ends the replacement. Only for a
+    # short while: long after the change, an old cookie is just a stale copy
+    # and must not be able to end the new session.
+    rotated_sessions = {}
+    rotation_logout_window = 60  # seconds
+
+    def _end_server_session(sid, follow_rotation=False):
+        """End a session. follow_rotation (logout only) also ends its replacements.
+
+        A late request with an old cookie must not end the replacement, so
+        expiry checks leave follow_rotation off. Returns False when a logout
+        came with a cookie replaced too long ago: the replacement stays logged
+        in, and its rotation marker stays so the response leaves the browser's
+        current cookie alone.
+        """
+        with login_lock:
+            seen = set()
+            while sid and sid not in seen:
+                seen.add(sid)
+                active_sessions.pop(sid, None)
+                if not follow_rotation:
+                    break
+                rotation = rotated_sessions.get(sid)
+                if rotation is None:
+                    break
+                new_sid, _exp, rotated_at = rotation
+                if time.monotonic() - rotated_at > rotation_logout_window:
+                    return False
+                rotated_sessions.pop(sid, None)
+                sid = new_sid
+        return True
+
+    def _rotate_server_session(old_sid, now, expires_at):
+        """Swap old_sid for a new id in one step. None if old_sid was already logged out."""
+        with login_lock:
+            for k in [k for k, (_new, exp, _at) in rotated_sessions.items() if exp <= now]:
+                rotated_sessions.pop(k, None)
+            if not old_sid or active_sessions.get(old_sid, 0) <= now:
+                active_sessions.pop(old_sid, None)
+                return None
+            active_sessions.pop(old_sid, None)
+            new_sid = secrets.token_urlsafe(32)
+            active_sessions[new_sid] = expires_at
+            rotated_sessions[old_sid] = (new_sid, expires_at, time.monotonic())
+            return new_sid
+
+    class _RotationAwareSessionInterface(SecureCookieSessionInterface):
+        """Keep a late old-cookie response from overwriting a replacement cookie.
+
+        After a password change rotates a session, a request that was sent with
+        the old cookie may finish later. Its response would otherwise delete the
+        browser's cookie or put the old one back, logging the browser out.
+        """
+
+        def save_session(self, app_, sess, response):
+            incoming_sid = g.get('incoming_sid')
+            if incoming_sid:
+                with login_lock:
+                    rotated = incoming_sid in rotated_sessions
+                outgoing_sid = sess.get('sid')
+                if rotated and (not outgoing_sid or outgoing_sid == incoming_sid):
+                    # Skip the cookie, but keep the cache hint the base class adds.
+                    if sess.accessed:
+                        response.vary.add("Cookie")
+                    return
+            super().save_session(app_, sess, response)
+
+    app.session_interface = _RotationAwareSessionInterface()
+
+    @app.before_request
+    def remember_incoming_sid():
+        g.incoming_sid = session.get('sid')
+
+    def _session_still_authorized(now):
+        """Recheck this request's session right before it changes anything.
+
+        Call with config_lock held: the request may have waited for the lock
+        while another session logged it out or changed the password.
+        """
+        if not _server_session_valid(session.get('sid'), now):
+            return False
+        _cur_user, cur_hash, cur_token = _current_credentials()
+        return _webpanel_hash_usable(cur_hash) and hmac.compare_digest(
+            str(session.get('cred_token') or ""), cur_token
+        )
+
+    def _session_gone_response(saved=False):
+        session.clear()
+        if saved:
+            return jsonify({
+                "error": "Config saved, including the new login details, but your session ended. Log in again with the new details.",
+                "saved": True,
+            }), 401
+        return jsonify({"error": "Session expired"}), 401
+
+    migrated_hashes = {}
+
+    def _current_credentials():
+        """(username, password hash, credentials token) from config.yml.
+
+        A plain password is hashed first. Reading the file and publishing the
+        token happen under one lock, so a slow request can never bring back
+        the token of older credentials.
+        """
+        with config_lock:
+            disk_cfg = _load_config_from_disk()
+            disk_cfg, changed = _webpanel_plain_pass_to_hash(disk_cfg, migrated_hashes)
+            if changed:
+                try:
+                    _save_config_to_disk(disk_cfg)
+                except Exception as exc:
+                    _stats_record_error(exc)
+            wp_cfg = _normalize_config_for_runtime(disk_cfg).get("webpanel", {})
+            username = str(wp_cfg.get("username") or "admin")
+            stored_hash = str(wp_cfg.get("password_hash") or "")
+            return username, stored_hash, _credentials_token(username, stored_hash)
+
+    def _credentials_token(username, stored_hash):
+        """Random token for the current credentials. Call with config_lock held.
+
+        Any change of username or password (also back to an older value) gives
+        a new token, which logs out every session holding the old one.
+        """
+        key = (username, stored_hash)
+        with login_lock:
+            if cred_state['key'] != key:
+                cred_state['key'] = key
+                cred_state['token'] = secrets.token_urlsafe(32)
+            return cred_state['token']
+
+    def _save_config_from_browser(cfg, incoming_wp, new_hash):
+        """Merge, validate and save a config from the browser. Call with config_lock held.
+
+        Returns {"error": response} or {"config": ..., "token": ..., "changed": bool}.
+        """
+        disk_cfg, _ = _webpanel_plain_pass_to_hash(_load_config_from_disk(), migrated_hashes)
+        disk_wp = disk_cfg.get("webpanel") if isinstance(disk_cfg, dict) and isinstance(disk_cfg.get("webpanel"), dict) else {}
+        old_user = str(disk_wp.get("username") or "admin")
+        old_hash = str(disk_wp.get("password_hash") or "")
+        if new_hash:
+            incoming_wp["password_hash"] = new_hash
+        elif old_hash:
+            incoming_wp["password_hash"] = old_hash
+        cfg = dict(cfg)
+        cfg["webpanel"] = incoming_wp
+        fb_new_pw = cfg.get("filebrowser", {}).get("password") if isinstance(cfg.get("filebrowser"), dict) else None
+        if str(fb_new_pw or "").strip():
+            _fb_pw, fb_problem = _filebrowser_check_password(fb_new_pw)
+            if fb_problem:
+                return {"error": (jsonify({"error": "The Filebrowser password must have at least 12 characters and must not be the example password."}), 400)}
+        account_changes = _secret_account_changes(cfg, disk_cfg)
+        if account_changes:
+            return {"error": (jsonify({"error": f"Enter the {' and '.join(account_changes)} password again when you change its username or data folder."}), 400)}
+        cfg = _merge_config_secrets(cfg, disk_cfg)
+        fb_merged = cfg.get("filebrowser") if isinstance(cfg.get("filebrowser"), dict) else {}
+        disk_fb = disk_cfg.get("filebrowser") if isinstance(disk_cfg, dict) and isinstance(disk_cfg.get("filebrowser"), dict) else {}
+        fb_already_running = (
+            _coerce_bool(disk_fb.get("enabled", True), True)
+            and _coerce_bool(fb_merged.get("credentials_initialized", False), False)
+        )
+        # The stored password is only used to set up the Filebrowser account.
+        # An installation that is already on and set up keeps working, so other
+        # settings can still be saved; turning it on or setting it up needs a
+        # usable password.
+        if (_coerce_bool(fb_merged.get("enabled", True), True) and not fb_already_running
+                and str(fb_merged.get("password") or "").strip()):
+            if _filebrowser_check_password(fb_merged.get("password"))[1]:
+                return {"error": (jsonify({"error": "The stored Filebrowser password is too short or the example password. Enter a new one (at least 12 characters) to enable Filebrowser."}), 400)}
+        missing = _services_missing_password(cfg)
+        if missing:
+            return {"error": (jsonify({"error": f"Set a password before enabling {' and '.join(missing)}."}), 400)}
+        try:
+            validated = _validate_config_for_save(cfg)
+        except ValueError as exc:
+            # Only send back our own validation messages, never other exception text.
+            message = _CONFIG_VALIDATION_MESSAGES.get(str(exc), "The config is not valid.")
+            return {"error": (jsonify({"error": message}), 400)}
+        except Exception:
+            return {"error": (jsonify({"error": "The config is not valid."}), 400)}
+        try:
+            _save_config_to_disk(validated)
+        except Exception as exc:
+            _stats_record_error(exc)
+            # The exception text stays in the server's stats/log, not in the response.
+            return {"error": (jsonify({"error": "Could not save config.yml. Check file permissions and the server log."}), 500)}
+        wp_saved = validated.get("webpanel") or {}
+        new_user = str(wp_saved.get("username") or "admin")
+        saved_hash = str(wp_saved.get("password_hash") or "")
+        token = _credentials_token(new_user, saved_hash)
+        return {"config": validated, "token": token, "changed": (new_user, saved_hash) != (old_user, old_hash)}
+
+    @app.before_request
+    def check_auth():
+        public_endpoints = {'login_page', 'logout_page', 'webpanel_css', 'webpanel_js', 'logo_png'}
+        if request.endpoint in public_endpoints or request.path in ('/login', '/logout', '/webpanel.css', '/webpanel.js', '/logo.png'):
+            return None
+
+        if not session.get('authenticated'):
+            if request.path.startswith('/api/'):
+                return jsonify({"error": "Unauthorized"}), 401
+            return redirect('/login')
+
+        now = time.time()
+        login_time = session.get('login_time', 0)
+        last_activity = session.get('last_activity', 0)
+        session_timeout = 1800  # 30 minutes in seconds
+
+        expired = (now - login_time > session_timeout) or (now - last_activity > session_timeout)
+        if not expired and not _server_session_valid(session.get('sid'), now):
+            expired = True
+        if not expired:
+            # Changing the username or password logs out every existing session.
+            _cur_user, cur_hash, cur_token = _current_credentials()
+            if not _webpanel_hash_usable(cur_hash) or not hmac.compare_digest(
+                str(session.get('cred_token') or ""), cur_token
+            ):
+                expired = True
+
+        if expired:
+            _end_server_session(session.get('sid'))
+            session.clear()
+            if request.path.startswith('/api/'):
+                return jsonify({"error": "Session expired"}), 401
+            return redirect('/login')
+
+        # The cookie is not rewritten here: ordinary responses carry no
+        # Set-Cookie, so a late one cannot replace a newer session cookie.
+        # The 30-minute absolute limit (login_time) also bounds inactivity.
 
     @app.get("/")
     def webpanel_root():
@@ -2866,36 +3708,182 @@ def _create_webpanel_app():
     def webpanel_js():
         return send_from_directory(current_dir, "webpanel.js")
 
+    @app.get("/logo.png")
+    def logo_png():
+        return send_from_directory(current_dir, "logo.png")
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login_page():
+        if request.method == "POST":
+            # A login started by another website (browsers mark it as
+            # cross-site) is refused before it can count as a failed attempt.
+            if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+                return jsonify({"error": "Log in from the panel's own login page."}), 403
+            data = request.get_json(silent=True)
+            if data is None:
+                data = request.form
+            if not hasattr(data, "get"):
+                return jsonify({"error": "Send username and password."}), 400
+            username = data.get("username", "")
+            password = data.get("password", "")
+            if not isinstance(username, str) or not isinstance(password, str):
+                return jsonify({"error": "Send username and password as text."}), 400
+            username = username.strip()
+            password = password.strip()
+
+            now = time.time()
+            client = _client_key()
+            remaining = _lockout_remaining(client, now)
+            if remaining:
+                msg = f"Too many failed login attempts. Try again in {max(1, remaining // 60)} minute(s)."
+                if request.is_json:
+                    resp = jsonify({"error": msg})
+                else:
+                    resp = app.response_class(msg, mimetype="text/plain")
+                resp.status_code = 429
+                resp.headers["Retry-After"] = str(remaining)
+                return resp
+
+            expected_user, expected_hash, expected_token = _current_credentials()
+            if not _webpanel_hash_usable(expected_hash):
+                msg = ("Web panel login is disabled until a password is set: add webpanel.password "
+                       f"to config.yml (at least {WEBPANEL_MIN_PASS_LENGTH} characters, not 'changeme') "
+                       "or restart the program to be asked for one.")
+                if request.is_json:
+                    return jsonify({"error": msg}), 503
+                return msg, 503
+
+            user_ok = hmac.compare_digest(username.encode('utf-8'), expected_user.encode('utf-8'))
+            # Always check the hash, also for a wrong username, so timing does not tell which was wrong.
+            pass_ok = check_password_hash(expected_hash, password)
+            if user_ok and pass_ok:
+                _clear_failures(client)
+                # The hash check ran without the lock (it is slow). Issue the
+                # session under the lock, and only if the login settings were
+                # not changed in the meantime: otherwise the new session would
+                # carry an outdated token and fail on its next request.
+                with config_lock:
+                    if _current_credentials() != (expected_user, expected_hash, expected_token):
+                        msg = "The login settings were just changed. Please log in again."
+                        if request.is_json:
+                            return jsonify({"error": msg}), 409
+                        return msg, 409
+                    old_sid = session.get('sid')
+                    # The 30 minutes start now, not before the password check.
+                    issued_at = time.time()
+                    # Logging in again in the same browser replaces its session
+                    # like a password change does, so a logout still on its way
+                    # with the old cookie also ends the new one.
+                    new_sid = _rotate_server_session(old_sid, issued_at, issued_at + session_lifetime)
+                    session.clear()
+                    session['authenticated'] = True
+                    session['user'] = expected_user
+                    session['login_time'] = issued_at
+                    session['sid'] = new_sid or _start_server_session(issued_at)
+                    session['last_activity'] = issued_at
+                    session['cred_token'] = expected_token
+                    session.permanent = True
+                if request.is_json:
+                    return jsonify({"success": True, "redirect": "/panel"})
+                return redirect("/panel")
+            else:
+                _record_failure(client, now)
+                if request.is_json:
+                    return jsonify({"error": "Invalid username or password"}), 401
+                if os.path.exists(os.path.join(current_dir, "login.html")):
+                    return send_from_directory(current_dir, "login.html"), 401
+                return "Invalid username or password", 401
+
+        # Only a session that is still valid skips the form; a retired one
+        # (for example after a password change whose reply never arrived)
+        # must be able to log in again.
+        if session.get("authenticated") and _server_session_valid(session.get('sid'), time.time()):
+            return redirect("/panel")
+        if os.path.exists(os.path.join(current_dir, "login.html")):
+            return send_from_directory(current_dir, "login.html")
+        return "Login required", 200
+
+    @app.post("/logout")
+    def logout_page():
+        # Only a JSON POST ends the session: another site cannot send one
+        # without the browser asking this panel first (CORS preflight), so a
+        # link or form elsewhere cannot log the user out.
+        if not request.is_json:
+            return jsonify({"error": "Log out from the panel."}), 400
+        # Same lock as config saves: a logout cannot land between a save's
+        # session check and its session rotation.
+        with config_lock:
+            ended = _end_server_session(session.get('sid'), follow_rotation=True)
+        if not ended:
+            # Sent with a cookie from before a password change, too long ago to
+            # follow: say so instead of reporting a logout that did not happen.
+            return jsonify({"error": "This page has an outdated session. Reload the panel and log out again."}), 409
+        session.clear()
+        return jsonify({"success": True})
+
     @app.get("/api/config")
     def api_get_config():
         cfg = _normalize_config_for_runtime(_load_config_from_disk())
+        masked, secrets_set = _mask_config_secrets(cfg)
         return jsonify({
-            "config": cfg,
+            "config": masked,
             "meta": {
                 "config_path": os.path.abspath(config_path),
                 "loaded_at": time.time(),
+                "secrets_set": secrets_set,
             },
         })
 
     @app.put("/api/config")
     def api_put_config():
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "config is required"}), 400
         cfg = body.get("config")
-        try:
-            validated = _validate_config_for_save(cfg)
-        except Exception as exc:
-            return jsonify({"error": str(exc)}), 400
-        try:
-            _save_config_to_disk(validated)
-        except Exception as exc:
-            _stats_record_error(exc)
-            return jsonify({"error": f"Could not save config.yml: {exc}"}), 500
+        if not isinstance(cfg, dict):
+            return jsonify({"error": "config is required"}), 400
+        incoming_wp = dict(cfg.get("webpanel") or {}) if isinstance(cfg.get("webpanel"), dict) else {}
+        raw_pass = incoming_wp.pop("password", "")
+        if raw_pass is None:
+            raw_pass = ""
+        if not isinstance(raw_pass, str):
+            return jsonify({"error": "The password must be text."}), 400
+        new_pass = raw_pass.strip()
+        incoming_wp.pop("password_hash", None)  # never accepted from the browser
+        if new_pass:
+            problem = _webpanel_pass_problem(new_pass)
+            if problem:
+                return jsonify({"error": f"Web panel password: {_WEBPANEL_PASS_PROBLEM_MESSAGES[problem]}"}), 400
+        new_hash = _webpanel_hash_pass(new_pass) if new_pass else ""
+        with config_lock:
+            if not _session_still_authorized(time.time()):
+                return _session_gone_response()
+            result = _save_config_from_browser(cfg, incoming_wp, new_hash)
+            if "error" in result:
+                return result["error"]
+            validated, new_token, creds_changed = result["config"], result["token"], result["changed"]
+            # Other sessions are logged out by a credential change; keep this one,
+            # under a fresh server-side session id with the same absolute deadline.
+            new_sid = session.get('sid')
+            if creds_changed:
+                now = time.time()
+                login_time = float(session.get('login_time') or now)
+                new_sid = _rotate_server_session(session.get('sid'), now, login_time + session_lifetime)
+                if new_sid is None:
+                    # Session ended while saving: the change is stored, but no new session.
+                    return _session_gone_response(saved=True)
+        wp_saved = validated.get("webpanel") or {}
+        session['user'] = str(wp_saved.get("username") or "admin")
+        session['cred_token'] = new_token
+        session['sid'] = new_sid
+        masked, secrets_set = _mask_config_secrets(validated)
         return jsonify({
-            "config": validated,
+            "config": masked,
             "meta": {
                 "config_path": os.path.abspath(config_path),
                 "saved_at": time.time(),
                 "note": "Restart required to apply everything.",
+                "secrets_set": secrets_set,
             },
         })
 
@@ -4186,6 +5174,7 @@ def main():
             except Exception:
                 pass
 
+    _remove_orphan_config_temp_files(os.path.dirname(os.path.realpath(config_path)) or ".")
     loaded_config = read_config()
     if loaded_config is None:
         config = {}
@@ -4291,14 +5280,22 @@ def main():
             webpanel_cfg = {}
         default_webpanel_host = str(webpanel_cfg.get('host', '0.0.0.0'))
         default_webpanel_port = _coerce_int(webpanel_cfg.get('port', 5000), default=5000, min_value=1, max_value=65535)
+        default_webpanel_username = str(webpanel_cfg.get('username') or 'admin').strip() or 'admin'
+        webpanel_cfg, _ = _webpanel_plain_pass_to_hash({'webpanel': webpanel_cfg})
+        webpanel_cfg = webpanel_cfg['webpanel']
+        default_webpanel_hash = str(webpanel_cfg.get('password_hash') or '').strip()
         host_input = input(f"Webserver host (default {default_webpanel_host}): ").strip()
         port_input = input(f"Webserver port (default {default_webpanel_port}): ").strip()
         selected_host = host_input or default_webpanel_host
         selected_port = _coerce_int(port_input, default=default_webpanel_port, min_value=1, max_value=65535)
+        if not _webpanel_hash_usable(default_webpanel_hash):
+            default_webpanel_username, default_webpanel_hash = _prompt_webpanel_credentials(default_webpanel_username)
         config['webpanel'] = {
             'enabled': True,
             'host': selected_host,
             'port': selected_port,
+            'username': default_webpanel_username,
+            'password_hash': default_webpanel_hash,
         }
 
     disks = config.get('disks', [])
@@ -4595,6 +5592,8 @@ def main():
             'enabled': _coerce_bool(webpanel_cfg_from_runtime.get('enabled', True), True),
             'host': str(webpanel_cfg_from_runtime.get('host', '0.0.0.0')),
             'port': _coerce_int(webpanel_cfg_from_runtime.get('port', 5000), default=5000, min_value=1, max_value=65535),
+            'username': str(webpanel_cfg_from_runtime.get('username') or 'admin').strip() or 'admin',
+            'password_hash': str(webpanel_cfg_from_runtime.get('password_hash') or '').strip(),
         }
 
         new_config = {
@@ -4725,6 +5724,7 @@ def main():
     initial_vfs_paths = build_vfs_base_paths(src_folders, disks, extra_vfs_paths)
     set_vfs_base_paths(initial_vfs_paths)
 
+    config = _ensure_webpanel_login(config, webhook_url)
     start_webpanel_thread(config, webhook_url)
 
     fuse_start_status = start_fuse_server_thread(fuse_server_config, fuse_upload_src, webhook_url)
@@ -4767,7 +5767,16 @@ def main():
             except Exception as exc:
                 print_and_discord(f"FUSE mount active, but folder is not readable for this user: {exc}", webhook_url)
 
-    start_filebrowser_docker(config.get("filebrowser", {}), fuse_server_config.get("mount_point"), webhook_url)
+    try:
+        start_filebrowser_docker(config.get("filebrowser", {}), fuse_server_config.get("mount_point"), webhook_url)
+    except EOFError:
+        # Filebrowser is optional: without a terminal to answer its questions,
+        # skip it instead of stopping the balancer.
+        print_and_discord(
+            "Filebrowser needs a password but there is no terminal to ask for one. "
+            "Set filebrowser.password (min. 12 characters) in config.yml; Filebrowser is skipped for now.",
+            webhook_url,
+        )
 
     webdav_serve_root_path = None
     if webdav_enabled and webdav_server_config.get('use_fuse_mount_as_root', True):
